@@ -25,7 +25,7 @@
 use std::time::Duration;
 
 use nsh_base::{button, theme};
-
+use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 use nsh_erika::simple::{CommandRequest, VideoCommand};
 use nsh_erika::{PlatformComponents, PlayerState, events::ErikaEvent};
@@ -94,14 +94,20 @@ pub fn App() -> impl IntoElement {
 
     let on = move |page: Page| computed(move || pages.page.get() == page);
 
-    view()
-        .flex_col()
-        .flex_1()
-        .bg(move || theme().background)
-        .child(when(on(Page::Lifecycle), || lifecycle_page()))
-        .child(when(on(Page::External), || external_page()))
-        .child(when(on(Page::Internal), || internal_page()))
-        .child(when(on(Page::Home), || home_page()))
+    // 0.7 的 window model v2：**宿主自己不显窗口**（`MainWindowOptions::visible_at_launch`
+    // 恒为 false，见 nsh-core `desktop/window.rs`），窗口由应用在树里声明 ——
+    // 树里的**第一个** window 继承启动默认值（nsh.json `"window"` / `AppOptions` 的
+    // 标题与尺寸），所以它是 `id("main")` 的主窗口。没有它 = 一个窗口都不开 = "打不开"。
+    app_window().id("demo").content(move || {
+        view()
+            .flex_col()
+            .flex_1()
+            .bg(move || theme().background)
+            .child(when(on(Page::Lifecycle), || lifecycle_page()))
+            .child(when(on(Page::External), || external_page()))
+            .child(when(on(Page::Internal), || internal_page()))
+            .child(when(on(Page::Home), || home_page()))
+    })
 }
 
 /// 首页：三个入口 + 生命周期读数。
@@ -359,45 +365,43 @@ pub fn ExternalPage() -> impl IntoElement {
 
     // 页面自己 open + play + 挂弹幕：所以**不传 `src`**（组件不该再开一遍 —— 换片那条
     // 路径会清掉弹幕轨），也不写 `playing`（不干预）。画面只负责显示。
-    root.child(
-        nsh_erika::erika_video_for(player).flex_1(),
-    )
-    .child(
-        bar()
-            .child(tap(
-                move || if playing.get() { "暂停" } else { "播放" }.to_string(),
-                toggle,
-            ))
-            .child(tap(|| "-10s".to_string(), seek_back))
-            .child(tap(|| "+10s".to_string(), seek_forward))
-            .child(tap(|| "音量 -".to_string(), quieter))
-            .child(tap(|| "音量 +".to_string(), louder))
-            .child(tap(
-                move || {
-                    if muted.get() {
-                        "取消静音"
-                    } else {
-                        "静音"
-                    }
-                    .to_string()
-                },
-                mute,
-            ))
-            .child(tap(|| "停止".to_string(), stop))
-            .child(tap(|| "← 返回（销毁引擎）".to_string(), back))
-            .child(
-                text(move || {
-                    status_line(
-                        position.get(),
-                        duration.get(),
-                        volume.get(),
-                        muted.get(),
-                        error.get(),
-                    )
-                })
-                .text_color(move || theme().muted_foreground),
-            ),
-    )
+    root.child(nsh_erika::erika_video_for(player).flex_1())
+        .child(
+            bar()
+                .child(tap(
+                    move || if playing.get() { "暂停" } else { "播放" }.to_string(),
+                    toggle,
+                ))
+                .child(tap(|| "-10s".to_string(), seek_back))
+                .child(tap(|| "+10s".to_string(), seek_forward))
+                .child(tap(|| "音量 -".to_string(), quieter))
+                .child(tap(|| "音量 +".to_string(), louder))
+                .child(tap(
+                    move || {
+                        if muted.get() {
+                            "取消静音"
+                        } else {
+                            "静音"
+                        }
+                        .to_string()
+                    },
+                    mute,
+                ))
+                .child(tap(|| "停止".to_string(), stop))
+                .child(tap(|| "← 返回（销毁引擎）".to_string(), back))
+                .child(
+                    text(move || {
+                        status_line(
+                            position.get(),
+                            duration.get(),
+                            volume.get(),
+                            muted.get(),
+                            error.get(),
+                        )
+                    })
+                    .text_color(move || theme().muted_foreground),
+                ),
+        )
 }
 
 /// ③ 组件自建引擎：**没有句柄**，控制全走 props。
@@ -405,7 +409,7 @@ pub fn ExternalPage() -> impl IntoElement {
 pub fn InternalPage() -> impl IntoElement {
     let pages = use_context::<Pages>().expect("App 应该 provide 了 Pages");
     let src = test_video();
-    let root = view().flex_col().flex_1().bg(move || theme().background);
+
     let back = {
         let pages = pages;
         move || pages.back()
@@ -454,79 +458,84 @@ pub fn InternalPage() -> impl IntoElement {
         }
     };
 
-    root.child(
-        nsh_erika::erika_video()
-            .src(src)
-            .playing(move || playing.get())
-            .muted(move || muted.get())
-            .volume(move || volume.get())
-            .rate(move || rate.get())
-            .on_progress(move |progress: &nsh_erika::simple::VideoProgress| {
-                position.set(Duration::from_millis(progress.position_ms));
-                duration.set(progress.duration_ms.map(Duration::from_millis));
-            })
-            .on_ended(move || ended.set(true))
-            .command(move || command.get())
-            .flex_1(),
-    )
-    .child(
-        bar()
-            .child(tap(
-                move || {
-                    if playing.get() {
-                        "暂停".to_string()
-                    } else {
-                        "播放".to_string()
-                    }
-                },
-                toggle_playing,
-            ))
-            .child(tap(|| "-10s".to_string(), {
-                let command = command;
-                move || {
-                    command.set(Some(CommandRequest::new(VideoCommand::Seek(
-                        position.get().saturating_sub(Duration::from_secs(10)),
-                    ))))
-                }
-            }))
-            .child(tap(|| "+10s".to_string(), {
-                let command = command;
-                move || {
-                    command.set(Some(CommandRequest::new(VideoCommand::Seek(
-                        position.get() + Duration::from_secs(10),
-                    ))))
-                }
-            }))
-            .child(tap(|| "音量 -".to_string(), quieter))
-            .child(tap(|| "音量 +".to_string(), louder))
-            .child(tap(
-                move || {
-                    if muted.get() {
-                        "取消静音".to_string()
-                    } else {
-                        "静音".to_string()
-                    }
-                },
-                toggle_muted,
-            ))
-            .child(tap(move || format!("倍速 {:.1}x", rate.get()), cycle_rate))
-            .child(tap(|| "← 返回（销毁引擎）".to_string(), back))
-            .child(
-                text(move || {
-                    let total = duration
-                        .get()
-                        .map(|duration| clock(duration.as_secs_f64()))
-                        .unwrap_or_else(|| "--:--".to_string());
-                    let line = format!("{} / {}", clock(position.get().as_secs_f64()), total);
-                    if ended.get() {
-                        format!("{line}   播完了")
-                    } else {
-                        line
-                    }
+    let src = src.clone();
+    view()
+        .flex_col()
+        .flex_1()
+        .bg(move || theme().background)
+        .child(
+            nsh_erika::erika_video()
+                .src(src)
+                .playing(move || playing.get())
+                .muted(move || muted.get())
+                .volume(move || volume.get())
+                .rate(move || rate.get())
+                .on_progress(move |progress: &nsh_erika::simple::VideoProgress| {
+                    position.set(Duration::from_millis(progress.position_ms));
+                    duration.set(progress.duration_ms.map(Duration::from_millis));
                 })
-                .text_color(move || theme().muted_foreground),
-            ),
-    )
+                .on_ended(move || ended.set(true))
+                .command(move || command.get())
+                .flex_1(),
+        )
+        .child(
+            bar()
+                .child(tap(
+                    move || {
+                        if playing.get() {
+                            "暂停".to_string()
+                        } else {
+                            "播放".to_string()
+                        }
+                    },
+                    toggle_playing,
+                ))
+                .child(tap(|| "-10s".to_string(), {
+                    let command = command;
+                    move || {
+                        command.set(Some(CommandRequest::new(VideoCommand::Seek(
+                            position.get().saturating_sub(Duration::from_secs(10)),
+                        ))))
+                    }
+                }))
+                .child(tap(|| "+10s".to_string(), {
+                    let command = command;
+                    move || {
+                        command.set(Some(CommandRequest::new(VideoCommand::Seek(
+                            position.get() + Duration::from_secs(10),
+                        ))))
+                    }
+                }))
+                .child(tap(|| "音量 -".to_string(), quieter))
+                .child(tap(|| "音量 +".to_string(), louder))
+                .child(tap(
+                    move || {
+                        if muted.get() {
+                            "取消静音".to_string()
+                        } else {
+                            "静音".to_string()
+                        }
+                    },
+                    toggle_muted,
+                ))
+                .child(tap(move || format!("倍速 {:.1}x", rate.get()), cycle_rate))
+                .child(tap(|| "← 返回（销毁引擎）".to_string(), back))
+                .child(
+                    text(move || {
+                        let total = duration
+                            .get()
+                            .map(|duration| clock(duration.as_secs_f64()))
+                            .unwrap_or_else(|| "--:--".to_string());
+                        let line = format!("{} / {}", clock(position.get().as_secs_f64()), total);
+                        if ended.get() {
+                            format!("{line}   播完了")
+                        } else {
+                            line
+                        }
+                    })
+                    .text_color(move || theme().muted_foreground),
+                ),
+        )
 }
 
 /// 片源：`TEST_VIDEO`，默认仓库里的 `media/tiny.mkv`。
