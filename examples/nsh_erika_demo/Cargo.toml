@@ -10,8 +10,8 @@ nsh-base = "0.7"
 env_logger = "0.11"
 
 # 本仓库的封装 crate（`examples/player` → `../..`）。
-# `escape-hatch`：泄漏诊断要用 `ErikaSession`（守卫）自己持有引擎做"进程常驻"实验。
-nsh-erika = { path = "../..", features = ["escape-hatch"] }
+nsh-erika = { path = "../.." }
+libc = "0.2.191"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nsh-platform-linux = { version = "0.7", default-features = false }

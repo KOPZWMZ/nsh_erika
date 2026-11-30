@@ -50,13 +50,6 @@ fn register_components_window(components: &PlatformComponents) {
     nsh_erika::register(components);
 }
 
-thread_local! {
-    /// 【泄漏诊断】`REUSE=1` 时进程内复用的引擎。用来验证"引擎常驻能否避免
-    /// VA→Vulkan 桥反复重建"：一个引擎、反复 open/stop。
-    static REUSED_ENGINE: std::cell::RefCell<Option<std::rc::Rc<nsh_erika::ErikaSession>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
 /// 当前在哪个页面。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -102,35 +95,6 @@ pub fn App() -> impl IntoElement {
         base: stored(None),
     };
     provide_context(pages);
-
-    // 【诊断】`AUTO_CYCLE=N`：自动来回进出 ① 生命周期页 N 次（每次 2.5s 切换）。
-    // 给"没有鼠标 / 在脚本里跑"的泄漏测试用：不用点按钮也能制造"建—销"循环。
-    if let Some(n) = std::env::var("AUTO_CYCLE").ok().and_then(|s| s.parse::<u32>().ok()) {
-        let step = signal(0u32);
-        let _auto = stored(set_interval(Duration::from_millis(2500), move || {
-            let s = step.get();
-            if s >= n * 2 {
-                return;
-            }
-            step.set(s + 1);
-            if s % 2 == 0 {
-                pages.enter(Page::Lifecycle);
-            } else {
-                pages.back();
-            }
-        }));
-    }
-
-    // 【诊断】`SNAP_EVERY_MS=4000`：不管在哪个页面，每 4 秒打一行快照。
-    // 用来回答"资源到底是漏了，还是被池子占着、过一会才还"——停手后数字若自己下降就不是漏。
-    if let Some(ms) = std::env::var("SNAP_EVERY_MS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-    {
-        let _snap = stored(set_interval(Duration::from_millis(ms), move || {
-            eprintln!("[demo] idle {}", Snapshot::now().line());
-        }));
-    }
 
     let on = move |page: Page| computed(move || pages.page.get() == page);
 
@@ -263,53 +227,15 @@ pub fn LifecyclePage() -> impl IntoElement {
         move || pages.back()
     };
 
-    let reuse = std::env::var("REUSE").as_deref() == Ok("1");
-    let player = if reuse {
-        // 一个引擎跨页面复用：每次进页面只是 open/stop，桥只在第一次建。
-        let handle = REUSED_ENGINE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if slot.is_none() {
-                match nsh_erika::ErikaSession::create() {
-                    Ok(session) => *slot = Some(std::rc::Rc::new(session)),
-                    Err(error) => eprintln!("[demo] 引擎起不来: {error}"),
-                }
-            }
-            slot.as_ref().map(|session| session.player())
-        });
-        let Some(handle) = handle else {
+    let player = match nsh_erika::ErikaPlayer::new() {
+        Ok(player) => player,
+        Err(error) => {
+            eprintln!("[demo] 引擎起不来: {error}");
             return root
                 .child(text("引擎起不来：看日志").flex_1())
                 .child(bar().child(tap(|| "← 返回".to_string(), back)));
-        };
-        handle
-    } else {
-        match nsh_erika::ErikaPlayer::new() {
-            Ok(player) => player,
-            Err(error) => {
-                eprintln!("[demo] 引擎起不来: {error}");
-                return root
-                    .child(text("引擎起不来：看日志").flex_1())
-                    .child(bar().child(tap(|| "← 返回".to_string(), back)));
-            }
         }
     };
-    if reuse {
-        // `ALT=1`：每次进页面换一个分辨率，逼 `frames()` 重建 Vulkan 帧上下文。
-        // 每次都真 open（同一部片 = 反复 open/stop；`ALT=1` 时换分辨率逼桥重建）。
-        let alternate = std::env::var("ALT").as_deref() == Ok("1")
-            && pages.visits.get_untracked() % 2 == 1;
-        let uri = if alternate {
-            "/home/kopdbook/rust_target/alt320.mp4".to_string()
-        } else {
-            src.clone()
-        };
-        player.open(nsh_erika::MediaRequest::new(uri.clone()));
-        player.play();
-        eprintln!("[demo] REUSE open {uri}");
-        let handle = player.clone();
-        cleanup(move || handle.stop());
-        eprintln!("[demo] REUSE：同一个引擎，第 {} 次进页面", pages.visits.get_untracked());
-    }
     {
         let now = Snapshot::now();
         let base = pages.base.get().unwrap_or_else(Snapshot::now);
@@ -689,6 +615,10 @@ struct Snapshot {
     /// 其中 dma-buf 与 /dev/dri 的个数（看是谁在漏）。
     fd_dmabuf: usize,
     fd_dri: usize,
+    /// PSS 拆分（MiB）：匿名 / 文件 / 共享内存。匿名涨=堆，shmem 涨=GPU/dma-buf 类。
+    pss_anon: f64,
+    pss_file: f64,
+    pss_shmem: f64,
     /// 线程名 → 个数（排好序，方便直接比）。
     names: Vec<(String, usize)>,
 }
@@ -722,7 +652,9 @@ impl Snapshot {
         let mut fd_dri = 0;
         if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
             for entry in entries.flatten() {
-                let Ok(target) = std::fs::read_link(entry.path()) else { continue };
+                let Ok(target) = std::fs::read_link(entry.path()) else {
+                    continue;
+                };
                 let target = target.to_string_lossy();
                 fds += 1;
                 if target.contains("dma-buf") || target.contains("dmabuf") {
@@ -732,12 +664,34 @@ impl Snapshot {
                 }
             }
         }
+        let (mut pss_anon, mut pss_file, mut pss_shmem) = (0.0, 0.0, 0.0);
+        if let Ok(rollup) = std::fs::read_to_string("/proc/self/smaps_rollup") {
+            for line in rollup.lines() {
+                let kb = || {
+                    line.split_whitespace()
+                        .nth(1)
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .map(|kb| kb / 1024.0)
+                        .unwrap_or(0.0)
+                };
+                if line.starts_with("Pss_Anon:") {
+                    pss_anon = kb();
+                } else if line.starts_with("Pss_File:") {
+                    pss_file = kb();
+                } else if line.starts_with("Pss_Shmem:") {
+                    pss_shmem = kb();
+                }
+            }
+        }
         Self {
             threads,
             rss_kb,
             fds,
             fd_dmabuf,
             fd_dri,
+            pss_anon,
+            pss_file,
+            pss_shmem,
             names: names.into_iter().collect(),
         }
     }
@@ -751,6 +705,9 @@ impl Snapshot {
             fds: 0,
             fd_dmabuf: 0,
             fd_dri: 0,
+            pss_anon: 0.0,
+            pss_file: 0.0,
+            pss_shmem: 0.0,
             names: Vec::new(),
         }
     }
@@ -789,8 +746,7 @@ impl Snapshot {
         if grew.is_empty() {
             "（无）".to_string()
         } else {
-            grew
-                .iter()
+            grew.iter()
                 .map(|(name, count)| format!("{name}+{count}"))
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -800,9 +756,12 @@ impl Snapshot {
     /// 一行摘要：终端日志用。
     fn line(&self) -> String {
         format!(
-            "线程 {} · RSS {:.1} MiB · fd {} (dma-buf {} / dri {}) · erika-engine {}",
+            "线程 {} · RSS {:.1} MiB · PSS a/{:.1} f/{:.1} s/{:.1} · fd {} (dma-buf {} / dri {}) · erika-engine {}",
             self.threads,
             self.rss_mib(),
+            self.pss_anon,
+            self.pss_file,
+            self.pss_shmem,
             self.fds,
             self.fd_dmabuf,
             self.fd_dri,

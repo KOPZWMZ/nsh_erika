@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, LazyLock},
+    time::Duration,
+};
 
 use actor_lite::ActorHandle;
 
@@ -10,7 +13,21 @@ use crate::{
         source::{FrameSlot, ViewSource},
     },
 };
+/// 进程级引擎（`RESIDENT_ENGINE` 模式用）：第一次访问时创建，之后全程复用。
+///
+/// 取舍：
+/// - 它**永不 Drop**（`LazyLock` 不做析构），所以退出时不摘表也不 `stop()` —— 进程要退了，
+///   交给操作系统即可；也意味着**没有"重启引擎"的入口**（需要的话换 `OnceLock<Mutex<Option<_>>>`）；
+/// - 常驻期间 `registry` 里那台 `ViewSource` 同样一直注册着，页面反复挂载/卸载不会再
+///   `unregister` —— 这是有意的，不要当泄漏修；
+/// - 起不来时 panic（`LazyLock` 里没法回传 `Err`）。
+pub static ERIKA_SESSION: LazyLock<ErikaSession> =
+    LazyLock::new(|| ErikaSession::create().expect("播放引擎启动失败"));
 
+/// 引擎模式：Linux 的 VA→VK 桥每建一次会漏 3 个 `/dev/dri` fd + 4 个 radeonsi 线程
+/// （FFmpeg hwcontext 侧，master 未修），所以那一台只能进程常驻；其它平台每次播放新建、
+/// 卸载即销毁（更省内存，电视这种低内存设备尤其需要）。
+pub(crate) const RESIDENT_ENGINE: bool = cfg!(target_os = "linux");
 /// 唯一所有者：不可克隆。Drop 即关机。
 pub struct ErikaSession {
     pub(crate) id: u64,
