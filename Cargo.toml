@@ -53,6 +53,10 @@ required-features = ["escape-hatch"]
 name = "drop_probe"
 required-features = ["escape-hatch"]
 
+[[example]]
+name = "leak_probe"
+required-features = ["escape-hatch"]
+
 # 集成测试都要逃生舱：`tests/common` 用 `ErikaSession`（守卫）建引擎。
 # 写成 `required-features` 而不是靠 `#![cfg]`：不带 feature 时这些 target 直接不编译，
 # 而不是编成"0 个用例还显示 PASS"。

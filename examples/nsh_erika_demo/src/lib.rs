@@ -50,6 +50,13 @@ fn register_components_window(components: &PlatformComponents) {
     nsh_erika::register(components);
 }
 
+thread_local! {
+    /// 【泄漏诊断】`REUSE=1` 时进程内复用的引擎。用来验证"引擎常驻能否避免
+    /// VA→Vulkan 桥反复重建"：一个引擎、反复 open/stop。
+    static REUSED_ENGINE: std::cell::RefCell<Option<std::rc::Rc<nsh_erika::ErikaSession>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// 当前在哪个页面。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -68,6 +75,9 @@ struct Pages {
     page: Signal<Page>,
     /// 进过几次播放页 —— 用来确认"反复进出"真的发生了。
     visits: Signal<u32>,
+    /// 线程/RSS 的基线：第一次进首页时抓一次，之后一直跟它比。
+    /// 放这里是因为它必须活得比页面长（进页面时首页会卸载）。
+    base: Stored<Option<Snapshot>>,
 }
 
 impl Pages {
@@ -89,8 +99,38 @@ pub fn App() -> impl IntoElement {
     let pages = Pages {
         page: signal(Page::Home),
         visits: signal(0),
+        base: stored(None),
     };
     provide_context(pages);
+
+    // 【诊断】`AUTO_CYCLE=N`：自动来回进出 ① 生命周期页 N 次（每次 2.5s 切换）。
+    // 给"没有鼠标 / 在脚本里跑"的泄漏测试用：不用点按钮也能制造"建—销"循环。
+    if let Some(n) = std::env::var("AUTO_CYCLE").ok().and_then(|s| s.parse::<u32>().ok()) {
+        let step = signal(0u32);
+        let _auto = stored(set_interval(Duration::from_millis(2500), move || {
+            let s = step.get();
+            if s >= n * 2 {
+                return;
+            }
+            step.set(s + 1);
+            if s % 2 == 0 {
+                pages.enter(Page::Lifecycle);
+            } else {
+                pages.back();
+            }
+        }));
+    }
+
+    // 【诊断】`SNAP_EVERY_MS=4000`：不管在哪个页面，每 4 秒打一行快照。
+    // 用来回答"资源到底是漏了，还是被池子占着、过一会才还"——停手后数字若自己下降就不是漏。
+    if let Some(ms) = std::env::var("SNAP_EVERY_MS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        let _snap = stored(set_interval(Duration::from_millis(ms), move || {
+            eprintln!("[demo] idle {}", Snapshot::now().line());
+        }));
+    }
 
     let on = move |page: Page| computed(move || pages.page.get() == page);
 
@@ -115,12 +155,15 @@ pub fn App() -> impl IntoElement {
 pub fn HomePage() -> impl IntoElement {
     let pages = use_context::<Pages>().expect("App 应该 provide 了 Pages");
 
-    // 实时线程数：每 300ms 采一次。
+    // 进程级快照：**全部线程**（不只是 erika-engine）+ RSS，每 300ms 采一次。
     // `set_interval` 返回的 `Spawned` 一被 drop 就会取消任务，而组件体**返回即结束** ——
     // 所以必须把它存进 owner（`stored`），不能只用 `let _ = …`。
-    let threads = signal(engine_threads());
+    let snap = signal(Snapshot::now());
+    if pages.base.get().is_none() {
+        pages.base.replace(Some(Snapshot::now())); // 基线：还没进过任何播放页时的那一份
+    }
     let _ticker = stored(set_interval(Duration::from_millis(300), move || {
-        threads.set(engine_threads())
+        snap.set(Snapshot::now())
     }));
 
     view()
@@ -153,15 +196,58 @@ pub fn HomePage() -> impl IntoElement {
             },
         ))
         .child(
-            text(move || format!("erika 线程数：{}（0 = 引擎已全部回收）", threads.get()))
-                .text_color(move || theme().foreground),
+            text(move || {
+                let now = snap.get();
+                let base = pages.base.get().unwrap_or_else(Snapshot::now);
+                format!(
+                    "线程 {}（基线 {}，{:+}）· RSS {:.1} MiB（{:+.1}）· erika-engine {}",
+                    now.threads,
+                    base.threads,
+                    now.threads as i64 - base.threads as i64,
+                    now.rss_mib(),
+                    now.rss_mib() - base.rss_mib(),
+                    now.erika()
+                )
+            })
+            .text_color(move || theme().foreground),
         )
+        // 泄漏指纹：**名字级**的增量。erika-engine 归零但这里还在涨，就是底层池没退。
+        .child(
+            text(move || {
+                let now = snap.get();
+                let base = pages.base.get().unwrap_or_else(Snapshot::now);
+                let grew = now.grew_by(&base);
+                if grew.is_empty() {
+                    "没有线程在累积（和基线一致）".to_string()
+                } else {
+                    format!(
+                        "累积：{}",
+                        grew
+                            .iter()
+                            .take(8)
+                            .map(|(name, count)| format!("{name} +{count}"))
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    )
+                }
+            })
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(tap(
+            || "重新取基线 =".to_string(),
+            {
+                let pages = pages;
+                move || {
+                    pages.base.replace(Some(Snapshot::now()));
+                }
+            },
+        ))
         .child(
             text(move || format!("进入次数：{}", pages.visits.get()))
                 .text_color(move || theme().muted_foreground),
         )
         .child(
-            text("反复进出：数字应该回到 0。一个活着的引擎约 30~40 个线程（子线程继承了线程名），别拿 1 当基准。")
+            text("反复进出：erika-engine 应回到 0，且「累积」那行应该一直是空的。一个活着的引擎约 20~40 个线程。")
                 .text_color(move || theme().muted_foreground),
         )
 }
@@ -177,19 +263,62 @@ pub fn LifecyclePage() -> impl IntoElement {
         move || pages.back()
     };
 
-    let player = match nsh_erika::ErikaPlayer::new() {
-        Ok(player) => player,
-        Err(error) => {
-            eprintln!("[demo] 引擎起不来: {error}");
+    let reuse = std::env::var("REUSE").as_deref() == Ok("1");
+    let player = if reuse {
+        // 一个引擎跨页面复用：每次进页面只是 open/stop，桥只在第一次建。
+        let handle = REUSED_ENGINE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                match nsh_erika::ErikaSession::create() {
+                    Ok(session) => *slot = Some(std::rc::Rc::new(session)),
+                    Err(error) => eprintln!("[demo] 引擎起不来: {error}"),
+                }
+            }
+            slot.as_ref().map(|session| session.player())
+        });
+        let Some(handle) = handle else {
             return root
                 .child(text("引擎起不来：看日志").flex_1())
                 .child(bar().child(tap(|| "← 返回".to_string(), back)));
+        };
+        handle
+    } else {
+        match nsh_erika::ErikaPlayer::new() {
+            Ok(player) => player,
+            Err(error) => {
+                eprintln!("[demo] 引擎起不来: {error}");
+                return root
+                    .child(text("引擎起不来：看日志").flex_1())
+                    .child(bar().child(tap(|| "← 返回".to_string(), back)));
+            }
         }
     };
-    eprintln!(
-        "[demo] LifecyclePage 挂载：erika 线程数 = {}",
-        engine_threads()
-    );
+    if reuse {
+        // `ALT=1`：每次进页面换一个分辨率，逼 `frames()` 重建 Vulkan 帧上下文。
+        // 每次都真 open（同一部片 = 反复 open/stop；`ALT=1` 时换分辨率逼桥重建）。
+        let alternate = std::env::var("ALT").as_deref() == Ok("1")
+            && pages.visits.get_untracked() % 2 == 1;
+        let uri = if alternate {
+            "/home/kopdbook/rust_target/alt320.mp4".to_string()
+        } else {
+            src.clone()
+        };
+        player.open(nsh_erika::MediaRequest::new(uri.clone()));
+        player.play();
+        eprintln!("[demo] REUSE open {uri}");
+        let handle = player.clone();
+        cleanup(move || handle.stop());
+        eprintln!("[demo] REUSE：同一个引擎，第 {} 次进页面", pages.visits.get_untracked());
+    }
+    {
+        let now = Snapshot::now();
+        let base = pages.base.get().unwrap_or_else(Snapshot::now);
+        eprintln!(
+            "[demo] LifecyclePage 挂载：{}  累积相对基线：{}",
+            now.line(),
+            now.grew_line(&base)
+        );
+    }
     cleanup(move || eprintln!("[demo] LifecyclePage 卸载：引擎应该开始销毁"));
 
     // 句柄交给组件即完成使命（组件在挂载时认领票据）；这一页不调任何控制方法。
@@ -240,10 +369,7 @@ pub fn ExternalPage() -> impl IntoElement {
                 .child(bar().child(tap(|| "← 返回".to_string(), back)));
         }
     };
-    eprintln!(
-        "[demo] ExternalPage 挂载：erika 线程数 = {}",
-        engine_threads()
-    );
+    eprintln!("[demo] ExternalPage 挂载：{}", Snapshot::now().line());
     cleanup(move || eprintln!("[demo] ExternalPage 卸载：引擎应该开始销毁"));
 
     let initial = player.progress();
@@ -548,28 +674,140 @@ fn test_danmaku() -> String {
     std::env::var("TEST_DANMAKU").unwrap_or_else(|_| "../../media/danmaku.json".to_string())
 }
 
-/// 本进程里叫 `erika-engine` 的线程数。
+/// 一次进程级快照：**全部**线程名的直方图 + RSS。
 ///
-/// Linux 读 `/proc/self/task/*/comm`（线程名就是 `try_spawn_thread("erika-engine", …)`
-/// 传的那个）；别的平台没有等价物，返回 `0` 并在界面上显示成 0（**不代表没有泄漏**）。
-fn engine_threads() -> usize {
+/// 为什么不再只数 `erika-engine`：那只是一个线程名，erika 底下的 mpv / libplacebo /
+/// wgpu / Mesa 会起一堆 `disk$0` / `sh_opt0` / `gl0` / `gdrv0` 之类的**池子线程** ——
+/// 引擎的 `erika-engine` 退了，这些池子不一定退。真实泄漏就长在这些名字上，
+/// 所以要看全量，并且要能跟"刚启动时"的基线做差。
+#[derive(Clone, PartialEq)]
+struct Snapshot {
+    threads: usize,
+    rss_kb: u64,
+    /// 打开的 fd 数：dma-buf / DRM prime 泄漏最直接的证据。
+    fds: usize,
+    /// 其中 dma-buf 与 /dev/dri 的个数（看是谁在漏）。
+    fd_dmabuf: usize,
+    fd_dri: usize,
+    /// 线程名 → 个数（排好序，方便直接比）。
+    names: Vec<(String, usize)>,
+}
+
+impl Snapshot {
     #[cfg(target_os = "linux")]
-    {
-        std::fs::read_dir("/proc/self/task")
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|entry| {
-                        std::fs::read_to_string(entry.path().join("comm"))
-                            .is_ok_and(|name| name.trim() == "erika-engine")
-                    })
-                    .count()
+    fn now() -> Self {
+        let mut names: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut threads = 0;
+        if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+            for entry in entries.flatten() {
+                let name = std::fs::read_to_string(entry.path().join("comm"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                *names.entry(name).or_insert(0) += 1;
+                threads += 1;
+            }
+        }
+        let rss_kb = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|line| line.starts_with("VmRSS:"))
+                    .and_then(|line| line.split_whitespace().nth(1).map(str::to_string))
             })
-            .unwrap_or(0)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let mut fds = 0;
+        let mut fd_dmabuf = 0;
+        let mut fd_dri = 0;
+        if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+            for entry in entries.flatten() {
+                let Ok(target) = std::fs::read_link(entry.path()) else { continue };
+                let target = target.to_string_lossy();
+                fds += 1;
+                if target.contains("dma-buf") || target.contains("dmabuf") {
+                    fd_dmabuf += 1;
+                } else if target.contains("/dev/dri") {
+                    fd_dri += 1;
+                }
+            }
+        }
+        Self {
+            threads,
+            rss_kb,
+            fds,
+            fd_dmabuf,
+            fd_dri,
+            names: names.into_iter().collect(),
+        }
     }
+
+    /// 别的平台没有等价物：返回 0，界面上显示 0 —— **不代表没有泄漏**。
     #[cfg(not(target_os = "linux"))]
-    {
-        0
+    fn now() -> Self {
+        Self {
+            threads: 0,
+            rss_kb: 0,
+            fds: 0,
+            fd_dmabuf: 0,
+            fd_dri: 0,
+            names: Vec::new(),
+        }
+    }
+
+    fn rss_mib(&self) -> f64 {
+        self.rss_kb as f64 / 1024.0
+    }
+
+    fn count(&self, name: &str) -> usize {
+        self.names
+            .iter()
+            .find(|(each, _)| each == name)
+            .map_or(0, |(_, count)| *count)
+    }
+
+    /// `erika-engine`：nsh_erika 自己起的那个引擎线程。0 = 引擎本体已回收。
+    fn erika(&self) -> usize {
+        self.count("erika-engine")
+    }
+
+    /// 相对基线**变多**的线程名，按增量降序。判断泄漏最直接的一行。
+    fn grew_by(&self, base: &Snapshot) -> Vec<(String, usize)> {
+        let mut grew: Vec<(String, usize)> = self
+            .names
+            .iter()
+            .map(|(name, count)| (name.clone(), count.saturating_sub(base.count(name))))
+            .filter(|(_, delta)| *delta > 0)
+            .collect();
+        grew.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        grew
+    }
+
+    /// 相对基线的线程名增量，一行（终端日志用）。
+    fn grew_line(&self, base: &Snapshot) -> String {
+        let grew = self.grew_by(base);
+        if grew.is_empty() {
+            "（无）".to_string()
+        } else {
+            grew
+                .iter()
+                .map(|(name, count)| format!("{name}+{count}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    }
+
+    /// 一行摘要：终端日志用。
+    fn line(&self) -> String {
+        format!(
+            "线程 {} · RSS {:.1} MiB · fd {} (dma-buf {} / dri {}) · erika-engine {}",
+            self.threads,
+            self.rss_mib(),
+            self.fds,
+            self.fd_dmabuf,
+            self.fd_dri,
+            self.erika()
+        )
     }
 }
 
