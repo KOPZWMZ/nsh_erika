@@ -5,6 +5,8 @@ use nsh_core::prelude::*;
 use crate::COMPONENT_NAME;
 use crate::ErikaPlayer;
 use crate::SessionOwner;
+use crate::core::session::ERIKA_SESSION;
+use crate::core::session::RESIDENT_ENGINE;
 pub(crate) mod command;
 pub(crate) mod events;
 pub(crate) mod media;
@@ -42,7 +44,7 @@ pub fn ErikaVideo(props: ErikaVideoProps, cx: Scope<VideoEvent>) -> impl IntoEle
             None => {
                 // 票据已被认领（镜像），或者上一次挂载已经把它用掉了
                 if handle.is_engine_alive() {
-                    log::debug!("erika.video: 句柄已被认领，只显示")
+                    log::debug!("erika.video: 常驻引擎，只显示")
                 } else {
                     log::error!(
                         "erika.video: 这个 ErikaPlayer 已被上一次挂载消费（元素不能放进条件区域）"
@@ -51,22 +53,37 @@ pub fn ErikaVideo(props: ErikaVideoProps, cx: Scope<VideoEvent>) -> impl IntoEle
                 (None, handle)
             }
         },
-        None => match SessionOwner::create() {
-            Ok(session) => {
-                let p = session.player();
-                (Some(session), p)
+        None => {
+            if RESIDENT_ENGINE {
+                // 常驻：组件不持守卫，只显示
+                (None, ERIKA_SESSION.player())
+            } else {
+                match SessionOwner::create() {
+                    Ok(session) => {
+                        let p = session.player();
+                        (Some(session), p)
+                    }
+                    Err(error) => {
+                        log::error!("erika.video: 引擎起不来: {error}");
+                        return view().child(text(error)).into_element();
+                    }
+                }
             }
-            Err(error) => {
-                log::error!("erika.video: 引擎起不来: {error}");
-                return view().child(text(error)).into_element();
-            }
-        },
+        }
     };
     let _keep = owned.map(stored);
     check_unbound(&player);
     events::wire(&player, cx);
     props.apply(&player);
-
+    let p = player.clone();
+    cleanup(move || {
+        if RESIDENT_ENGINE {
+            p.stop();
+        }
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    });
     // 号在这个组件的整个生命里是**常量**（一个组件 = 一个引擎），所以直接写常量，
     // 不去读 `bind_player` 的 signal：那个节点可能比组件先被 dispose，那时读信号会 panic。
     // 「画面解绑」由元素销毁 + `Session::drop` 的 `unregister` 负责（C2 起守卫负责关机）。

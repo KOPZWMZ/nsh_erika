@@ -76,7 +76,7 @@
 use crate::core::cmd::{ErikaCmd, PlaybackCmd, SettingsCmd, SubtitleCmd};
 
 use crate::core::engine::ErikaEngine;
-use crate::core::session::ErikaSession;
+use crate::core::session::{ERIKA_SESSION, ErikaSession, RESIDENT_ENGINE};
 
 #[cfg(feature = "escape-hatch")]
 use crate::core::source::ViewSource;
@@ -253,14 +253,27 @@ impl ErikaPlayer {
     ///
     /// 失败（没有可用的 Vulkan 设备 / 线程起不来 / 启动卡住）返回 `Err(原因)`，不 panic ——
     /// 要不要 panic 由调用方决定。
+    ///
+    /// **例外：`RESIDENT_ENGINE`（Linux）下句柄借用的是进程级 [`ERIKA_SESSION`]
+    /// (crate::core::session::ERIKA_SESSION)，它由 `LazyLock` 建立并在失败时 panic**；
+    /// 常驻模式里引擎只建一次、也不随句柄 drop 而关机（组件只 `stop()` 播放）。
     pub fn new() -> Result<Self, String> {
-        let session = ErikaSession::create()?;
-        Ok(Self {
-            id: session.id,
-            player: session.player.clone(),
-            engine: session.engine.clone(),
-            session: Some(Arc::new(Mutex::new(Some(session)))),
-        })
+        if RESIDENT_ENGINE {
+            Ok(Self {
+                id: ERIKA_SESSION.id,
+                player: ERIKA_SESSION.player.clone(),
+                engine: ERIKA_SESSION.engine.clone(),
+                session: None,
+            })
+        } else {
+            let session = ErikaSession::create()?;
+            Ok(Self {
+                id: session.id,
+                player: session.player.clone(),
+                engine: session.engine.clone(),
+                session: Some(Arc::new(Mutex::new(Some(session)))),
+            })
+        }
     }
     /// 引擎线程还活着没有。组件用它区分"票据被别人认领（镜像）"和"票据已被上一次挂载消费"。
     pub(crate) fn is_engine_alive(&self) -> bool {
