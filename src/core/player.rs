@@ -76,7 +76,7 @@
 use crate::core::cmd::{ErikaCmd, PlaybackCmd, SettingsCmd, SubtitleCmd};
 
 use crate::core::engine::ErikaEngine;
-use crate::core::session::{ERIKA_SESSION, ErikaSession, RESIDENT_ENGINE};
+use crate::core::session::{ErikaSession, RESIDENT_SESSION};
 
 #[cfg(feature = "escape-hatch")]
 use crate::core::source::ViewSource;
@@ -243,37 +243,41 @@ impl ErikaPlayer {
         self.id
     }
 
-    /// 建一台引擎，并把**守卫装进句柄**。从这一行起所有方法都真的有效。
-    ///
-    /// 把返回的句柄交给 [`ErikaVideo`](crate::ErikaVideo)（`.bind_player(p)` 或
-    /// [`erika_video_for`](crate::erika_video_for)(p)），组件会在挂载时
-    /// `adopt()` 认领守卫 —— 从此**关机权归组件**：卸载即销毁。
-    ///
-    /// 如果这个句柄始终没被任何组件认领，它就随最后一根 clone 一起 drop，引擎跟着关。
-    ///
-    /// 失败（没有可用的 Vulkan 设备 / 线程起不来 / 启动卡住）返回 `Err(原因)`，不 panic ——
-    /// 要不要 panic 由调用方决定。
-    ///
-    /// **例外：`RESIDENT_ENGINE`（Linux）下句柄借用的是进程级 [`ERIKA_SESSION`]
-    /// (crate::core::session::ERIKA_SESSION)，它由 `LazyLock` 建立并在失败时 panic**；
-    /// 常驻模式里引擎只建一次、也不随句柄 drop 而关机（组件只 `stop()` 播放）。
+    /// 建一台播放器。**Linux 上等同于 [`new_static`](Self::new_static)**（见下）。
     pub fn new() -> Result<Self, String> {
-        if RESIDENT_ENGINE {
-            Ok(Self {
-                id: ERIKA_SESSION.id,
-                player: ERIKA_SESSION.player.clone(),
-                engine: ERIKA_SESSION.engine.clone(),
-                session: None,
-            })
-        } else {
-            let session = ErikaSession::create()?;
-            Ok(Self {
-                id: session.id,
-                player: session.player.clone(),
-                engine: session.engine.clone(),
-                session: Some(Arc::new(Mutex::new(Some(session)))),
-            })
+        if cfg!(target_os = "linux") {
+            // 保险：Linux 的 VA→VK 桥每建一次会漏 3 个 /dev/dri fd + 4 个驱动线程，
+            // 所以这里直接退回常驻，不允许调用方踩坑。
+            return Self::new_static();
         }
+        Self::new_per_page()
+    }
+
+    /// 每页一台：守卫装进句柄的票据，组件认领，卸载即销毁。
+    fn new_per_page() -> Result<Self, String> {
+        let session = ErikaSession::create()?;
+        Ok(Self {
+            id: session.id,
+            player: session.player.clone(),
+            engine: session.engine.clone(),
+            session: Some(Arc::new(Mutex::new(Some(session)))),
+        })
+    }
+    /// 常驻引擎：卸载后不销毁，重新进入也不创建
+    pub fn new_static() -> Result<Self, String> {
+        let mut slot = RESIDENT_SESSION
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if slot.is_none() {
+            slot.replace(ErikaSession::create()?); // 失败直接 ? 返回，不缓存失败
+        }
+        let session = slot.as_ref().expect("刚放进去的");
+        Ok(Self {
+            id: session.id,
+            player: session.player.clone(),
+            engine: session.engine.clone(),
+            session: None, // 无票：组件只显示，不关机
+        })
     }
     /// 引擎线程还活着没有。组件用它区分"票据被别人认领（镜像）"和"票据已被上一次挂载消费"。
     pub(crate) fn is_engine_alive(&self) -> bool {

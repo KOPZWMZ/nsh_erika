@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
@@ -21,13 +21,9 @@ use crate::{
 /// - 常驻期间 `registry` 里那台 `ViewSource` 同样一直注册着，页面反复挂载/卸载不会再
 ///   `unregister` —— 这是有意的，不要当泄漏修；
 /// - 起不来时 panic（`LazyLock` 里没法回传 `Err`）。
-pub static ERIKA_SESSION: LazyLock<ErikaSession> =
-    LazyLock::new(|| ErikaSession::create().expect("播放引擎启动失败"));
+pub static RESIDENT_SESSION: LazyLock<Mutex<Option<ErikaSession>>> =
+    LazyLock::new(|| Mutex::new(None));
 
-/// 引擎模式：Linux 的 VA→VK 桥每建一次会漏 3 个 `/dev/dri` fd + 4 个 radeonsi 线程
-/// （FFmpeg hwcontext 侧，master 未修），所以那一台只能进程常驻；其它平台每次播放新建、
-/// 卸载即销毁（更省内存，电视这种低内存设备尤其需要）。
-pub(crate) const RESIDENT_ENGINE: bool = cfg!(target_os = "linux");
 /// 唯一所有者：不可克隆。Drop 即关机。
 pub struct ErikaSession {
     pub(crate) id: u64,
@@ -79,5 +75,16 @@ impl Drop for ErikaSession {
     fn drop(&mut self) {
         crate::core::registry::unregister(self.id);
         self.engine.stop();
+    }
+}
+/// 组件"我要自己搞一台引擎"时统一走这里：
+/// Linux → 常驻（不持守卫）；其它平台 → 每页（守卫交给组件）。
+pub(crate) fn component_engine() -> Result<(Option<ErikaSession>, ErikaPlayer), String> {
+    if cfg!(target_os = "linux") {
+        Ok((None, ErikaPlayer::new_static()?))
+    } else {
+        let session = ErikaSession::create()?;
+        let player = session.player();
+        Ok((Some(session), player))
     }
 }

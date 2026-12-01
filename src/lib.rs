@@ -304,9 +304,6 @@ pub use core::player::ErikaPlayer;
 #[cfg(feature = "escape-hatch")]
 pub use core::session::ErikaSession;
 
-/// 组件内部用的别名：上面那个导出只在逃生舱下存在，组件两种配置都要能编。
-pub(crate) use crate::core::session::ErikaSession as SessionOwner;
-
 /// 原生控件名。
 ///
 /// 一般不用直接写：用 [`ErikaVideo`](crate::ErikaVideo)（`nsh_erika::erika_video().src(uri)`）就够了 ——

@@ -4,9 +4,7 @@ use nsh_core::prelude::*;
 
 use crate::COMPONENT_NAME;
 use crate::ErikaPlayer;
-use crate::SessionOwner;
-use crate::core::session::ERIKA_SESSION;
-use crate::core::session::RESIDENT_ENGINE;
+
 pub(crate) mod command;
 pub(crate) mod events;
 pub(crate) mod media;
@@ -53,23 +51,13 @@ pub fn ErikaVideo(props: ErikaVideoProps, cx: Scope<VideoEvent>) -> impl IntoEle
                 (None, handle)
             }
         },
-        None => {
-            if RESIDENT_ENGINE {
-                // 常驻：组件不持守卫，只显示
-                (None, ERIKA_SESSION.player())
-            } else {
-                match SessionOwner::create() {
-                    Ok(session) => {
-                        let p = session.player();
-                        (Some(session), p)
-                    }
-                    Err(error) => {
-                        log::error!("erika.video: 引擎起不来: {error}");
-                        return view().child(text(error)).into_element();
-                    }
-                }
+        None => match crate::core::session::component_engine() {
+            Ok(pair) => pair,
+            Err(error) => {
+                log::error!("erika.video: 引擎起不来: {error}");
+                return view().child(text(error)).into_element();
             }
-        }
+        },
     };
     let _keep = owned.map(stored);
     check_unbound(&player);
@@ -77,9 +65,7 @@ pub fn ErikaVideo(props: ErikaVideoProps, cx: Scope<VideoEvent>) -> impl IntoEle
     props.apply(&player);
     let p = player.clone();
     cleanup(move || {
-        if RESIDENT_ENGINE {
-            p.stop();
-        }
+        p.stop();
         unsafe {
             libc::malloc_trim(0);
         }
