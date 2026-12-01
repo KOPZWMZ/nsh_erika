@@ -12,7 +12,10 @@
 //! TEST_VIDEO=/path/to.mkv HOLD_MS=2000 N=8 cargo run --example leak_probe --features escape-hatch
 //! MESA_SHADER_CACHE_DISABLE=true N=6 cargo run --example leak_probe --features escape-hatch
 //! ```
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use nsh_erika::{ErikaPlayer, MediaRequest};
 
@@ -121,6 +124,9 @@ fn main() {
     println!("基线  {}", base.line());
 
     for round in 1..=rounds {
+        // 计时：`new()` 在 Linux 上等同常驻（第一次真建引擎，之后只克隆句柄），
+        // 所以第 1 轮和后面几轮的耗时差 ≈ "常驻省下来的建引擎时间"。
+        let t_new = Instant::now();
         let player = match ErikaPlayer::new() {
             Ok(player) => player,
             Err(error) => {
@@ -128,15 +134,23 @@ fn main() {
                 std::process::exit(1);
             }
         };
+        let new_ms = t_new.elapsed().as_secs_f64() * 1000.0;
+        let t_open = Instant::now();
         player.open(MediaRequest::new(video.clone()));
+        let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
         player.play();
         std::thread::sleep(Duration::from_millis(hold as u64));
         player.stop();
         std::thread::sleep(Duration::from_millis(200));
-        drop(player); // 票据 drop → 摘表 + stop → 引擎退出、presenter 析构
+        let t_drop = Instant::now();
+        drop(player); // 常驻模式下只 drop 句柄；每页模式才会真关机
+        let drop_ms = t_drop.elapsed().as_secs_f64() * 1000.0;
         std::thread::sleep(Duration::from_millis(800)); // 等线程退干净再看
 
         let now = Snap::now();
+        println!(
+            "第 {round} 轮  计时 new {new_ms:.1}ms · open {open_ms:.1}ms · drop {drop_ms:.1}ms"
+        );
         println!(
             "第 {round} 轮  {}  Δ线程 {:+} ΔRSS {:+.1} MiB",
             now.line(),
@@ -151,12 +165,3 @@ fn main() {
     println!("相对基线 累积 {}", end.grew(&base));
 }
 
-// 临时：检查 ErikaSession / ErikaPlayer 能否放进 static（需要 Send + Sync）。
-const _: fn() = || {
-    fn assert_send<T: Send>() {}
-    fn assert_sync<T: Sync>() {}
-    assert_send::<nsh_erika::ErikaSession>();
-    assert_sync::<nsh_erika::ErikaSession>();
-    assert_send::<nsh_erika::ErikaPlayer>();
-    assert_sync::<nsh_erika::ErikaPlayer>();
-};

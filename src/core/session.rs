@@ -20,7 +20,8 @@ use crate::{
 ///   交给操作系统即可；也意味着**没有"重启引擎"的入口**（需要的话换 `OnceLock<Mutex<Option<_>>>`）；
 /// - 常驻期间 `registry` 里那台 `ViewSource` 同样一直注册着，页面反复挂载/卸载不会再
 ///   `unregister` —— 这是有意的，不要当泄漏修；
-/// - 起不来时 panic（`LazyLock` 里没法回传 `Err`）。
+/// - 里面是 `Option`，所以 `ErikaPlayer::new_static()` 起不来时**返回 `Err` 且不缓存失败**，
+///   下次调用会重试；目前没有公开的关机入口（真需要时把它 `take()` 掉即可）。
 pub static RESIDENT_SESSION: LazyLock<Mutex<Option<ErikaSession>>> =
     LazyLock::new(|| Mutex::new(None));
 

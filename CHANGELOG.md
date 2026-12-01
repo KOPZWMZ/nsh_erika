@@ -6,6 +6,37 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)：每版分「新增 / 变更
 （破坏性）/ 修复 / 文档」几节，破坏性的写在最显眼的位置。
 
+## [0.3.1] - 2026-12-01
+
+**Linux 的引擎改成进程常驻，修掉反复进出播放页的资源泄漏。**
+
+### 修复
+
+- **反复进出播放页时每轮泄漏 3 个 `/dev/dri` fd + 4 个 radeonsi 驱动线程**（另有 ~7 MiB 匿名内存，
+  这部分是 glibc arena 保留，有上限）。根因在 FFmpeg 的 VA-API → Vulkan 桥：
+  `av_hwdevice_ctx_create(VAAPI)` 每次新建一个 VADisplay、`av_hwframe_ctx_create_derived`
+  每次拉起一套 Mesa 着色器编译队列，销毁时都不回收。FFmpeg 9.1 与本仓库验证时的 master 均复现；
+  纯 libva 直接调用（设备 / 上下文 / surface / dma-buf 导出）不泄漏，说明是 hwcontext 一侧的问题。
+  修法是不跟上游捆绑：让"桥"只建一次，泄漏被压到"每次启动一次"。
+
+### 新增
+
+- `ErikaPlayer::new_static()`：**进程常驻**引擎的句柄（**无票**：组件只显示、不认领）。
+  第二次起创建耗时 0 ms（只克隆句柄），每页模式建一次引擎约 40 ms（release）。
+
+### 变更（行为）
+
+- `ErikaPlayer::new()` 在 **Linux 上等同于 `new_static()`**：不再每页新建/销毁引擎，
+  离开播放页只 `stop()` 播放。其它平台行为不变（每页一台、卸载即销毁）。
+  这是刻意的保险，避免 Linux 调用方踩上面的泄漏；需要每页模式的场景请提 issue。
+- `ERIKA_SESSION: LazyLock<ErikaSession>` → `RESIDENT_SESSION: LazyLock<Mutex<Option<ErikaSession>>>`：
+  失败不再 panic，`new_static()` 返回 `Err` 且不缓存失败（下次调用会重试）。
+
+### 文档
+
+- `new()` / `new_static()` 说明两种生命周期与 Linux 的原因；README 增加「引擎生命周期」一节，
+  并在「重点注意」里补上"常驻引擎不随句柄销毁"。
+
 ## [0.3.0] - 2026-11-20
 
 **两条路线定稿 + 生命周期收成一条。** 画面从"只能拿句柄调方法"变成"一块带 props 的元素"，

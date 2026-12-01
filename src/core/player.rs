@@ -243,7 +243,8 @@ impl ErikaPlayer {
         self.id
     }
 
-    /// 建一台播放器。**Linux 上等同于 [`new_static`](Self::new_static)**（见下）。
+    /// 建一台播放器。Linux 上等同于 [`new_static`](Self::new_static)（那里有原因）；
+    /// 其它平台走 `new_per_page()`：每页一台，卸载即销毁。
     pub fn new() -> Result<Self, String> {
         if cfg!(target_os = "linux") {
             // 保险：Linux 的 VA→VK 桥每建一次会漏 3 个 /dev/dri fd + 4 个驱动线程，

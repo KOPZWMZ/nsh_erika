@@ -65,7 +65,7 @@ fn components_windows(components: &PlatformComponents) {
 ```rust
 use nsh_core::prelude::*;
 
-// 句柄路线：页面建引擎，组件认领所有权并显示（卸载即销毁）
+// 句柄路线：页面建引擎，组件认领所有权并显示（Linux 常驻，其它平台卸载即销毁）
 let player = nsh_erika::ErikaPlayer::new().expect("引擎起不来");
 player.open(nsh_erika::MediaRequest::new("/path/to/video.mkv"));
 player.play();
@@ -87,12 +87,23 @@ nsh_erika::erika_video().src(uri).playing(true).volume(0.8)
 
 `playing` / `muted` / `volume` / `rate` **不写 = 不干预**（`playing` 不写不会自动播）。
 
+### 引擎生命周期
+
+`ErikaPlayer::new()` 在 **Linux 上是进程常驻**的：Linux 的 VA-API → Vulkan 桥每建一次会漏
+3 个 `/dev/dri` fd + 4 个驱动线程（FFmpeg 侧，见 CHANGELOG 0.3.1），所以引擎只建一次，离开
+播放页只停播放。其它平台仍是"每页一台、卸载即销毁"（更省内存）。
+
+想**显式**要常驻就用 `ErikaPlayer::new_static()`（任何平台都可用）；它返回的是**无票**句柄：
+组件只显示、不认领，`stop()` 只是停播放，引擎不随句柄销毁。
+
 完整 API 见 [docs/api.md](docs/api.md)，可跑的完整示例见
 [`examples/nsh_erika_demo`](examples/nsh_erika_demo)。
 
 ## 重点注意
 
-- **不要把画面放进会重跑的区域**（`when` / `dynamic` / 列表）：区域重跑 = 组件重建 = **新引擎**。
+- **不要把画面放进会重跑的区域**（`when` / `dynamic` / 列表）：区域重跑 = 组件重建 = **新引擎**
+  （`new_static()` 的常驻句柄除外，重建只是重新绑定画面）。
+- **常驻引擎不随句柄销毁**：Linux 上 `new()` 也是常驻，离开播放页记得 `stop()`。
 - **props 不写 = 不干预**：`playing` / `muted` / `volume` / `rate` 都是如此，默认值由引擎给。
 - **`nsh run` 时 manifest 里的 `[patch]` 不生效**：nsh 生成的 manifest 才是 workspace 根，
   要在 `.cargo/config.toml` 里加 `paths = [".vendor/wgpu-hal"]`（脚本会写）。

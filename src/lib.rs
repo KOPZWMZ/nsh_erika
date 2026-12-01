@@ -230,7 +230,7 @@ pub mod state {
 
 /// **简化模式独有的数据类型**：`MediaSource`（`src` 的载荷）、命令、组件事件。
 ///
-/// 入口本身在根上：[`erika_video()`](crate::erika_video) / [`ErikaVideo`](crate::ErikaVideo)。
+/// 入口本身在根上：[`erika_video()`] / [`ErikaVideo`]。
 /// 这里只收"用简化模式时需要 import 的数据结构"，和句柄侧的类型分开，免得混在一张列表里。
 ///
 /// ```ignore
@@ -243,7 +243,7 @@ pub mod state {
 ///         .src(uri)
 ///         .playing(true)
 ///         .command(move || command.get())
-///         .on_progress(move |p: &VideoProgress| …),
+///         .on_progress(move |_progress: &VideoProgress| {}),
 /// )
 /// ```
 pub mod simple {
@@ -256,7 +256,7 @@ pub mod simple {
 
 /// 句柄侧的事件流：上游离散事件的转发 + 三条订阅出口。
 ///
-/// 组件侧（props 路线）的事件在 [`simple::VideoEvent`](crate::simple::VideoEvent)。
+/// 组件侧（props 路线）的事件在 [`simple::VideoEvent`]。
 pub mod events {
     pub use crate::core::listener::{
         ErikaEvent, ErikaEventsListener, ErikaListener, ErikaProgressListener, ErikaStatusListener,
@@ -265,7 +265,7 @@ pub mod events {
 }
 
 /// 帧源与帧载荷：**自写控件 / 出帧自检**才用，普通应用用
-/// [`ErikaVideo`](crate::ErikaVideo)。
+/// [`ErikaVideo`]。
 #[cfg(feature = "escape-hatch")]
 pub mod video {
     pub use crate::core::source::{FrameImage, FrameRequest, ViewSource};
@@ -306,7 +306,7 @@ pub use core::session::ErikaSession;
 
 /// 原生控件名。
 ///
-/// 一般不用直接写：用 [`ErikaVideo`](crate::ErikaVideo)（`nsh_erika::erika_video().src(uri)`）就够了 ——
+/// 一般不用直接写：用 [`ErikaVideo`]（`nsh_erika::erika_video().src(uri)`）就够了 ——
 /// `source` 号（`player.session_id()`）由组件自己写上去。
 pub const COMPONENT_NAME: &str = "erika.video";
 
