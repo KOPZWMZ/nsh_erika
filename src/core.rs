@@ -7,4 +7,5 @@ pub(crate) mod registry;
 pub(crate) mod session;
 
 pub(crate) mod source;
+pub(crate) mod timings;
 pub(crate) mod trace;

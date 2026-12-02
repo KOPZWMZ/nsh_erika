@@ -6,7 +6,8 @@
 //! 没有 CPU 回读兜底（见 dev_doc §8），导不进来就没有画面。
 
 use std::cell::{Cell, RefCell};
-use std::os::fd::AsRawFd;
+use std::collections::HashMap;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -57,17 +58,39 @@ impl FrameBinder {
         let trace = crate::core::trace::enabled();
         // 诊断：`NSH_ERIKA_TRACE=1` 时每秒一行 GTK tick 统计（实现在 `trace.rs`）。
         // `add_tick_callback` 收的是 `Fn`，所以要内部可变性。
+        // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
         let tick_probe = Rc::new(RefCell::new(crate::core::trace::TickProbe::from_env()));
-        // 基准用：`NSH_ERIKA_EXPORT=1280x720` 固定出帧尺寸，好和别的播放器同尺寸对比。
-        let fixed_export = std::env::var("NSH_ERIKA_EXPORT").ok().and_then(|value| {
-            let (w, h) = value.split_once('x')?;
-            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
-        });
+        // 按**底层缓冲身份**复用 `GdkDmabufTexture`。
+        //
+        // erika 的导出池只有 3 个槽，底层 dma-buf 反复用；不复用时每帧都新建一个
+        // `GdkDmabufTexture`，GSK 就得每帧重新做一次外部内存导入 —— 实测每来一张新纹理就
+        // 掉一拍（冻结画面时 tick=60/s、stalls=0，一换纹理就掉）。
+        // 复用以后 GSK 只在 3 个对象之间轮换，每帧只剩下 `set_paintable + 重绘`。
+        //
+        // 没有开关：这是唯一正确的做法（新建一帧一个新对象纯属浪费），
+        // 2026-12-02 收尾时把 `NSH_ERIKA_REUSE` 删了。
+        let texture_cache: Rc<RefCell<HashMap<(u64, u64), gtk::gdk::Texture>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        // 导出尺寸一变，底层缓冲就换成另一组（身份也是新的）—— 旧纹理全部作废，
+        // 不清就会一直涨（每换一次尺寸留一批）。
+        let cache_size = Rc::new(Cell::new((0u32, 0u32)));
+        // 拉取节奏 = **源的出帧节奏**（24fps 的片子就 24 次/秒），这是 Linux 的默认行为。
+        //
+        // 为什么：宿主是 60Hz 的帧时钟，一个 tick 要一帧的话，24fps 的视频也会被
+        // 重新渲染 + 重新拷 60 次/秒 —— GPU 白烧 2.5 倍（实测 80~90% vs Flutter 的 48%），
+        // 而且 60 次发布里混着 24 次真内容，采样相位一直在漂，2/3 节奏被打乱成 2/3/2/4，
+        // 眼睛看到的就是"规律地跳"。
+        //
+        // 源节奏从哪来：引擎线程用**解码器**的出帧增量在固定窗口上估出来
+        // （`FrameSlot::source_frame_micros`），与宿主拉多快无关；没测出来之前每个 tick 都要。
+        //
+
         // 导入失败之后**不再尝试**（没有兜底路径，重试只会每帧白建一次纹理）：
         // 置上就等于"这条路死了"，同时也就等于"只报一次"。
         let import_failed = Rc::new(Cell::new(false));
 
         self.picture.add_tick_callback(move |picture, _clock| {
+            let tick_started = Instant::now();
             // 解绑了，或者播放句柄全被 drop 了：收工（回调在这里返回 `Break` 后，
             // GTK 会把它连同捕获的帧源一起释放）。
             if !ticking.get() || !source.is_alive() {
@@ -85,8 +108,14 @@ impl FrameBinder {
             //   1. 少合成/少搬运一大截像素（竖版控件里放 16:9 的片子能省一半以上）；
             //   2. erika 拿这个尺寸当 libass 的 `PlayRes`，所以字幕按它排版后不会再被
             //      aspect-fit 拉伸 —— 非全屏时字幕变扁那个 bug 顺带没了。
-            let export =
-                fixed_export.unwrap_or_else(|| export_size(source.video_aspect(), width, height));
+            let export = export_size(source.video_aspect(), width, height);
+            // 钉住拉取频率时，没到点就**不向引擎要新帧**（画面沿用上一张）
+            // 每个 tick 都更新几何 + 置"要画面"的旗标；**渲不渲由引擎的节流决定**
+            // （`core/engine.rs::frame_tick`，周期 = 源的出帧节奏）。
+            //
+            // 为什么节流在引擎侧：宿主只有一个 60Hz 的帧时钟，拿它去猜"内容该多久一帧"
+            // 要么被取整（24 → 20fps），要么要自己维护相位。引擎手里有解码器的真实出帧
+            // 计数，判断"该不该渲"在那里最准。
             source.request_frame(FrameRequest {
                 export,
                 scale,
@@ -109,12 +138,42 @@ impl FrameBinder {
             let mut swapped = false;
             if generation != painted.get() {
                 match image {
-                    Some(image) => match texture_for(&image) {
+                    Some(image) => {
+                        if cache_size.get() != (width, height) {
+                            texture_cache.borrow_mut().clear();
+                            cache_size.set((width, height));
+                        }
+                        let import_started = Instant::now();
+                        let imported = match dmabuf_identity_of(&image) {
+                            Some(key) => {
+                                let cached = texture_cache.borrow().get(&key).cloned();
+                                match cached {
+                                    Some(texture) => Some(texture),
+                                    None => match texture_for(&image) {
+                                        Some(texture) => {
+                                            texture_cache
+                                                .borrow_mut()
+                                                .insert(key, texture.clone());
+                                            Some(texture)
+                                        }
+                                        None => None,
+                                    },
+                                }
+                            }
+                            // 不是 dma-buf（别的平台/别的路径）：直接建一张，不缓存。
+                            None => texture_for(&image),
+                        };
+                        // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
+                        crate::core::timings::record_gdk_import(
+                            import_started.elapsed().as_micros() as u64,
+                        );
+                        match imported {
                         Some(texture) => {
                             swapped = true;
                             if !first.get() {
                                 first.set(true);
-                                if let Some(frame) = image.as_dmabuf(){
+                                // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）（这条一次性日志也是临时的）
+                        if let Some(frame) = image.as_dmabuf(){
                                 log::info!(
                                     "erika.video: 第一帧 dma-buf {}x{} stride={} offset={}",
                                     frame.width(),
@@ -125,6 +184,8 @@ impl FrameBinder {
                                 }
                             }
                             picture.set_paintable(Some(&texture));
+                            // 对象没变、内容变了：不主动重绘的话 GSK 可能判定"无变化"
+                            picture.queue_draw();
                         }
                         // 导入失败（GSK 后端接不了 dma-buf）：没有兜底路径。
                         // 记下来（下一帧直接 Break）并告诉引擎；怎么办由调用者决定。
@@ -136,6 +197,7 @@ impl FrameBinder {
                                 source.report_video_unavailable(
                                     "GdkDmabufTexture 导入失败（GSK 后端接不了 dma-buf）".to_owned(),
                                 );
+                            }
                             }
                         }
                     },
@@ -154,6 +216,7 @@ impl FrameBinder {
             // 诊断（`NSH_ERIKA_TRACE=1`，实现在 `trace.rs`）
             if let Some(probe) = tick_probe.borrow_mut().as_mut() {
                 let now = Instant::now();
+                probe.note_busy(now.saturating_duration_since(tick_started));
                 if probe.tick(now, generation, swapped) {
                     probe.print(now);
                 }
@@ -177,6 +240,26 @@ impl Drop for FrameBinder {
     }
 }
 /// 把引擎给的 dma-buf 帧变成 GTK 能贴的纹理。
+/// 从一帧拿到它的 dma-buf 身份（非 dma-buf 就 `None`）。
+fn dmabuf_identity_of(image: &FrameImage) -> Option<(u64, u64)> {
+    let frame = image.as_dmabuf()?;
+    let owned = frame.try_clone_fd().ok()?;
+    dmabuf_identity(owned.as_raw_fd())
+}
+
+/// dma-buf 的"底层缓冲身份"。
+///
+/// erika 导出走的是 3 槽环形池（`DmabufExportPool::SLOTS = 3`），所以底层只有 3 块缓冲
+/// 在轮转；但每帧交出来的是 **dup 过的 fd**，编号每次都变。dup 出来的 fd 指向同一块
+/// 缓冲时 `st_dev + st_ino` 相同 —— 这就是可以拿来做缓存的稳定身份。
+fn dmabuf_identity(fd: std::os::fd::RawFd) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    // ManuallyDrop：这个 File 只是借来 fstat，**绝不能**关掉调用方的 fd
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+    let meta = file.metadata().ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
 fn texture_for(image: &FrameImage) -> Option<gtk::gdk::Texture> {
     // 交给 GDK 一份自己的 fd：它会在 release 回调里关掉，引擎那份不受影响。
     let frame = image.as_dmabuf()?;

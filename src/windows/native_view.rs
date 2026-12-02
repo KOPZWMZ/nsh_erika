@@ -56,18 +56,6 @@ use nsh_platform_windows::{
 use crate::core::source::export_size;
 use crate::core::source::{FrameImage, FrameRequest, ViewSource};
 
-/// `request_frame` 的最小间隔 = 引擎的**画面节奏**（[`FRAME_EVERY`]），不是随手写的数。
-///
-/// 不加这道闸会**自激**：`draw → request_frame → Wake → 引擎出帧 → waker → draw → …`。
-/// 视频 30fps 时这条链会被"没有新帧"自然打断；**一旦有弹幕在飘**，弹幕位置每 tick 都在动，
-/// 于是每次 Wake 都产出一次发布 —— 实测 600 次/秒，等于把每帧的拷贝 + 同步放大 20 倍。
-const REQUEST_EVERY: Duration = crate::core::engine::FRAME_EVERY;
-
-/// 多久没画上新画面，就允许越过 [`REQUEST_EVERY`] 再要一次。
-///
-/// 给"暂停时拖进度条"这类只有一次交互的场景兜底：那时不会再有 waker 回来叫我们。
-const STARVE_AFTER: Duration = Duration::from_millis(200);
-
 /// 注册用的工厂。
 pub(crate) fn factory() -> ComponentFactory {
     Rc::new(|cx: ComponentContext| -> Box<dyn NativeComponent> { Box::new(ErikaView::new(cx)) })
@@ -89,11 +77,10 @@ pub struct ErikaView {
     /// "第一帧"日志只打一次。
     first_frame: Cell<bool>,
     /// `NSH_ERIKA_TRACE=1`：每秒一行 tick/paint/frames 统计（和 Linux 共用 `TickProbe`）。
+    // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
     probe: RefCell<Option<crate::core::trace::TickProbe>>,
-    /// 上一次 `request_frame` 的时刻（`None` = 还没要过，第一次总是要）。
-    last_request: Cell<Option<Instant>>,
-    /// 上一次真正画上新画面的时刻（判断"饿死"用）。
-    last_paint: Cell<Option<Instant>>,
+    /// 心跳线程是否还活着（解绑/卸载时置 `false`）。
+    ticker_alive: Rc<std::sync::atomic::AtomicBool>,
 }
 
 /// 一张已经能画的帧：打开的纹理 + 包在它上面的 D2D 位图。
@@ -119,15 +106,18 @@ impl ErikaView {
             device_failed: Cell::new(false),
             open_failed: Cell::new(false),
             first_frame: Cell::new(false),
+            // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
             probe: RefCell::new(crate::core::trace::TickProbe::from_env()),
-            last_request: Cell::new(None),
-            last_paint: Cell::new(None),
+            ticker_alive: Rc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
 
 impl Drop for ErikaView {
     fn drop(&mut self) {
+        // 停掉心跳线程（它在下一轮看到 false 就退出）。
+        self.ticker_alive
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         // 控件卸载：把"叫醒我"的回调摘掉，别让帧槽一直攥着宿主上下文。
         if let Some(source) = self.source.take() {
             source.clear_host_waker();
@@ -158,20 +148,9 @@ impl NativeComponent for ErikaView {
         let aspect = source.video_aspect();
         let export = export_size(aspect, width, height);
 
-        // 要帧节流：见 `REQUEST_EVERY` / `STARVE_AFTER` 的说明。
-        let now = Instant::now();
-        let starving = self
-            .last_paint
-            .get()
-            .is_none_or(|painted| now.duration_since(painted) >= STARVE_AFTER);
-        let due = self
-            .last_request
-            .get()
-            .is_none_or(|asked| now.duration_since(asked) >= REQUEST_EVERY);
-        if starving || due {
-            self.last_request.set(Some(now));
-            source.request_frame(FrameRequest { export, scale });
-        }
+        // 每次 draw 都更新几何 + 置"要画面"的旗标；**渲不渲由引擎的节流决定**
+        // （`core/engine.rs::frame_tick` = 源的出帧节奏）。和 Linux 是同一套。
+        source.request_frame(FrameRequest { export, scale });
 
         // 取帧：代号变了（或者换了 dc = 设备重置过）才重建位图 —— 建一次要 QI +
         // OpenSharedResource，不能每帧做。
@@ -187,9 +166,6 @@ impl NativeComponent for ErikaView {
             if let Some(image) = image.as_deref() {
                 *cache = self.rebuild(dc, image, generation);
                 painted = cache.is_some();
-                if painted {
-                    self.last_paint.set(Some(Instant::now()));
-                }
             }
         }
 
@@ -247,6 +223,8 @@ impl NativeComponent for ErikaView {
                 let cx = self.cx.clone();
                 source.set_host_waker(std::sync::Arc::new(move || cx.redraw()));
                 self.source = Some(source);
+                // Windows 没有帧时钟：按源节奏拉帧就要求"到点有人叫醒 UI 线程"。
+                self.start_ticker();
                 // 立刻画一次 → `draw` 里 `request_frame` 发第一个 Wake，引擎才开始出帧。
                 self.cx.redraw();
             }
@@ -259,6 +237,34 @@ impl NativeComponent for ErikaView {
 }
 
 impl ErikaView {
+    /// 起一个 16ms 的心跳线程，模拟 Linux 那边的帧时钟。
+    ///
+    /// 为什么需要：Windows 的 `draw` 只由"引擎发布了一帧"（waker）或交互触发。
+    /// 按源节奏拉帧之后，两次请求之间会有一段时间没有任何唤醒 —— 链条就断了。
+    /// 心跳保证到点会有人来 `draw`，而**要不要真去要帧**仍由 `draw` 里的排程决定，
+    /// 所以心跳再密也不会多要帧。
+    ///
+    /// 频率取 16ms 和 GTK 的 60Hz 帧时钟一致；解绑/卸载时置 `false`，线程在下一轮退出。
+    fn start_ticker(&mut self) {
+        /// 心跳间隔：和 GTK 的 60Hz 帧时钟对齐。
+        const BEAT: Duration = Duration::from_millis(16);
+        use std::sync::atomic::Ordering;
+        // 先停掉旧的（重新绑定时会再起一个）。
+        self.ticker_alive.store(false, Ordering::Relaxed);
+        let alive = Rc::new(std::sync::atomic::AtomicBool::new(true));
+        self.ticker_alive = alive.clone();
+        let cx = self.cx.clone();
+        std::thread::spawn(move || {
+            while alive.load(Ordering::Relaxed) {
+                std::thread::sleep(BEAT);
+                if !alive.load(Ordering::Relaxed) {
+                    break;
+                }
+                cx.redraw();
+            }
+        });
+    }
+
     /// 把一帧共享纹理变成 D2D 位图。失败时返回 `None`（只报一次）。
     fn rebuild(
         &self,
