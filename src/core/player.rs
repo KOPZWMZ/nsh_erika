@@ -5,7 +5,7 @@
 //! `cmd.rs`;渲染握手件(帧邮箱 / 请求旗标)在 `source.rs`。本文件只放两样东西:
 //!
 //! 1. [`ErikaPlayer`]:句柄(`Clone + Send + Sync + Eq`),UI 唯一入口;
-//! 2. [`ErikaStatus`]:presenter 侧的观测量(音量 / 统计 / 错误)。
+//! 2. [`ErikaStatus`]:presenter 侧的观测量 + 引擎设置(音量 / 帧率 / 错误)。
 //!
 //! # 读 vs 写:**读直连 `Player`,写走队列**
 //!
@@ -76,6 +76,7 @@
 use crate::core::cmd::{ErikaCmd, PlaybackCmd, SettingsCmd, SubtitleCmd};
 
 use crate::core::engine::ErikaEngine;
+use crate::core::frame_rate::FrameRate;
 use crate::core::session::{ErikaSession, RESIDENT_SESSION};
 
 #[cfg(feature = "escape-hatch")]
@@ -111,7 +112,7 @@ pub use tracks::ErikaTracks;
 #[cfg(feature = "escape-hatch")]
 const CALL_WITH_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// 引擎视角的**状态快照**：presenter 侧那一半真相 + 几个方便字段。
+/// 引擎视角的**状态快照**：presenter 侧那一半真相 + 引擎设置 + 几个方便字段。
 ///
 /// 两条读法并存，分工是**粒度**，不是重复：
 ///
@@ -119,7 +120,8 @@ const CALL_WITH_TIMEOUT: Duration = Duration::from_millis(200);
 ///   `duration()` / `is_playing()` / `tracks()` —— 要"此刻一个值"就用它们；
 /// - **组查**（就是本结构）：一次拿到一组**同一瞬间**的值，外加"变了"的通知
 ///   （[`subscribe_status`](ErikaPlayer::subscribe_status)）。其中**只有 presenter 侧的
-///   那几项**（`volume` / `muted` / `danmaku` / `subtitle` / `error`）必须从这里拿。
+///   那几项**（`volume` / `muted` / `danmaku` / `subtitle` / `error`）和引擎自己的
+///   `frame_rate` 必须从这里拿。
 ///
 /// 四条限制，写进签名也写不到，只能靠这段话：
 ///
@@ -154,6 +156,10 @@ pub struct ErikaStatus {
     pub volume: f32,
     /// 静音。**不改** `volume`：上游 `set_muted` 只把输出压到 0。
     pub muted: bool,
+    /// 输出帧率目标（`Auto` / `Fps30` / `Fps60`）。
+    ///
+    /// 合成模式下**弹幕帧率 = 输出帧率**：要 60 弹幕就设 `Fps60`，`Auto` 会跟视频源。
+    pub frame_rate: FrameRate,
     /// 弹幕面板的初始化值（应用猜不到"实际生效的是什么"）。
     pub danmaku: DanmakuSnapshot,
     /// 字幕面板的初始化值（同上）。
@@ -455,6 +461,26 @@ impl ErikaPlayer {
     /// worker 提交后才变。
     pub fn rate(&self) -> f64 {
         self.player.playback_snapshot().clock.rate()
+    }
+
+    /// 设置**输出帧率目标**。
+    ///
+    /// - [`FrameRate::Auto`]：跟视频源（按解码器的实际出帧节奏；24fps 的片子就 24）；
+    /// - [`FrameRate::Fps30`] / [`FrameRate::Fps60`]：固定目标节奏。
+    ///
+    /// 合成模式下**弹幕帧率 = 输出帧率**：要 60 弹幕请选 `Fps60`；`Auto` 会让弹幕
+    /// 跟视频源。要"视频 24 + 弹幕 60"得用独立弹幕层，不是这个设置能表达的。
+    ///
+    /// 这是单向命令：失败/延迟见 [`status`](Self::status) 和
+    /// [`frame_rate`](Self::frame_rate)。固定值只是**目标/上限**：源没有新帧时导出仍可能
+    /// 返回 `None`，宿主刷新率低于目标时也会被 host tick 限制。
+    pub fn set_frame_rate(&self, rate: FrameRate) {
+        self.send_settings(SettingsCmd::FrameRate(rate));
+    }
+
+    /// 当前输出帧率设置（读引擎发布的状态，最多滞后一条命令）。
+    pub fn frame_rate(&self) -> FrameRate {
+        self.engine.get_state().frame_rate
     }
 
     /// 订阅**事件流**:erika 的离散事件(状态 / 缓冲 / 轨道 / 选轨 / 错误)逐条转发过来。

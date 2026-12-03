@@ -51,8 +51,63 @@ impl ErikaEngine {
     /// **保活泵不在这里**,它由 `run` 循环每轮独立调用(`keepalive_pump`)。
     ///
     /// 返回 `Some(文案)` = 这一帧发现**本机出不了帧**，由 `run` 写进状态让应用看到。
+    /// 估计**源的出帧间隔**，写进帧槽给控件用（控件按它拉帧）。
+    ///
+    /// 做法：固定 500ms 窗口上算 `Δ解码帧数 / Δt`。使用**解码器**的计数
+    /// （`decoded_video_frames`），它按源的节奏增长，与宿主拉多快无关。
+    ///
+    /// 为什么不能用"两次观测之间的增量除以帧数"：观测时刻由拉取节奏决定，
+    /// 拉慢时一次观测跨过 1 帧但已过去 50ms ⇒ 算出"每帧 50ms" ⇒ 越推越慢，
+    /// 最终自锁在 20fps（实测）。窗口法把采样时刻的影响压到 ±1 帧/500ms ≈ 8%。
+    fn update_source_frame_interval(&mut self) {
+        const WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+        let decoded = self.presenter.stats().decoded_video_frames;
+        let now = std::time::Instant::now();
+        let Some((started, frames_at_start)) = self.source_window else {
+            self.source_window = Some((now, decoded));
+            return;
+        };
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed < WINDOW {
+            return;
+        }
+        let frames = decoded.saturating_sub(frames_at_start);
+        self.source_window = Some((now, decoded));
+        if frames == 0 {
+            return;
+        }
+        let per_frame = elapsed.as_micros() as u64 / frames;
+        if !(5_000..=100_000).contains(&per_frame) {
+            return;
+        }
+        let previous = self.frames.source_frame_micros();
+        let blended = if previous == 0 {
+            per_frame
+        } else {
+            (previous * 3 + per_frame) / 4
+        };
+        self.frames.set_source_frame_micros(blended);
+        // 诊断：`NSH_ERIKA_TRACE=1` 时把估出来的速率打出来，方便和 `frames` 对照。
+        if crate::core::trace::enabled() {
+            log::info!(
+                "erika.video: 源出帧 ≈{:.1}fps（{per_frame}µs/帧，窗口 {} 帧/{:.0}ms）",
+                1_000_000.0 / blended as f64,
+                frames,
+                elapsed.as_secs_f64() * 1000.0,
+            );
+        }
+    }
+
     pub(super) fn pump_frame(&mut self) -> Option<String> {
         self.last_rendered = false;
+        // **出帧节流**：没到点就先不渲，而且**不消费这次请求** ——
+        // 顺序必须是 `due → swap → 渲 → mark`；反过来会"吃掉请求却没渲"，等价于丢一帧。
+        //
+        // 周期由主循环按**源的出帧节奏**维护（24fps 的片子 ≈39.6ms 一次），
+        // 所以宿主可以每个 tick 都来要，渲不渲由这里说了算。
+        if !self.frame_tick.due() {
+            return None;
+        }
         // 取一次请求快照：swap(false) = 读并复位，否则引擎会一直以为"被需要"
         if !self.request.want_frame.swap(false, Ordering::AcqRel) {
             return None;
@@ -67,9 +122,24 @@ impl ErikaEngine {
         };
 
         // Linux：导出这一帧（线性 dma-buf → `FrameImage::Dmabuf`）。Windows 的分支在下面。
+        //
+        // ⏱ 这一步是整个链路里**唯一没被计时**的一段：把渲染结果铺进一块**线性**
+        // dma-buf（GPU 要去平铺/搬运），代价随像素数走。怀疑卡顿就在这里，所以记下来。
+        #[cfg(target_os = "linux")]
+        let export_started = std::time::Instant::now();
         #[cfg(target_os = "linux")]
         let result = self.presenter.export_frame_dmabuf(width, height, scale);
+        #[cfg(target_os = "linux")]
+        {
+            let micros = export_started.elapsed().as_micros() as u64;
+            // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
+            crate::core::timings::record_export(micros);
+        }
+        // 这一拍到此为止：不管渲出没有（暂停 / 还没新帧），都按周期推进，
+        // 否则调用方每个 tick 都来要时，这里会每轮试一次。
+        self.frame_tick.mark();
         // 诊断：各阶段耗时，实现在 `trace.rs`（`NSH_ERIKA_TRACE=1` 才动）。
+        // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
         if let Some(probe) = self.timings_probe.as_mut() {
             probe.tick(&self.presenter);
         };
@@ -78,6 +148,9 @@ impl ErikaEngine {
             Ok(Some(frame)) => {
                 use crate::core::source::FrameImage;
                 use std::sync::Arc;
+                // 顺手更新"源出帧间隔"：解码器出了多少帧 / 用了多久，与拉取频率无关。
+                // 引擎据此决定出帧周期（见 `core/engine.rs::interval_for_source`）。
+                self.update_source_frame_interval();
                 self.frames.publish(Arc::new(FrameImage::Dmabuf(frame)));
                 self.last_rendered = true;
                 //重置音频泵的计时

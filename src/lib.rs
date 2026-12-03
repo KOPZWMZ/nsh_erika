@@ -157,6 +157,7 @@ compile_error!(
 );
 mod component;
 mod core;
+mod danmaku_core;
 #[cfg(target_os = "linux")]
 pub(crate) use linux as backend;
 #[cfg(target_os = "linux")]
@@ -288,6 +289,11 @@ pub use ::erika::PlayerState;
 /// 画面元素与两个构造器：**`erika_video()` = 简化模式**（组件自己建/管引擎），
 /// **`erika_video_for(player)` = 句柄模式**（你给它一台引擎）。
 pub use component::{ErikaVideo, ErikaVideoElement, ErikaVideoProps, erika_video, erika_video_for};
+/// 输出帧率目标：`Auto`（跟视频源）/ `Fps30` / `Fps45` / `Fps60`。
+///
+/// 句柄用 [`ErikaPlayer::set_frame_rate`]；props 路线用 `ErikaVideoProps::frame_rate`。
+/// 合成模式下弹幕帧率 = 输出帧率，要 60 弹幕请选 `Fps60`。
+pub use core::frame_rate::FrameRate;
 pub use core::player::ErikaPlayer;
 /// 会话守卫：**引擎的唯一所有者**，`Drop` 即关机。**只在 `escape-hatch` 下导出。**
 ///
@@ -303,6 +309,11 @@ pub use core::player::ErikaPlayer;
 /// ⚠️ 它**不可克隆**：整个进程里，一个引擎只可能有一个所有者。
 #[cfg(feature = "escape-hatch")]
 pub use core::session::ErikaSession;
+/// 独立弹幕层：复用 erika 的布局引擎、用 NSH Canvas 画的一层。
+///
+/// 和 `ErikaVideo` 自带的弹幕合成是两条路，**不要同时用**：独立模式请
+/// `player.danmaku().set_enabled(false)`，再把这个层盖在画面上。
+pub use danmaku_core::{ErikaDanmakuSession, danmaku_layer};
 
 /// 原生控件名。
 ///

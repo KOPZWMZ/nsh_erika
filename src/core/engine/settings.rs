@@ -1,6 +1,6 @@
-//! `SettingsCmd`:音量 / 倍速 / 音轨 / 字幕轨。
+//! `SettingsCmd`:音量 / 倍速 / 输出帧率 / 音轨 / 字幕轨。
 //!
-//! 都不改变"在播/不在播",但都会动 presenter 的内部状态:
+//! 都不改变"在播/不在播",但都会动 presenter 或引擎的出帧状态:
 //!
 //! - **音量**住在 presenter 的 `audio_output` 上,`erika::Player` 根本没有 —— 而且
 //!   `set_volume` 没有失败路径(`AudioOutputBackend::set_volume` 返回 `()`);
@@ -25,6 +25,9 @@ impl ErikaEngine {
             // set_volume / set_muted 都没有失败路径（`AudioOutputBackend::set_volume` 返回 ()）
             SettingsCmd::Volume(v) => self.presenter.set_volume(v),
             SettingsCmd::Muted(on) => self.presenter.set_muted(on),
+            // 输出帧率只动引擎自己的 `frame_tick`（下一轮 `run` 就会用新周期），
+            // 不碰 presenter / 解码器。
+            SettingsCmd::FrameRate(rate) => self.frame_rate = rate,
             SettingsCmd::AudioTrack(id) => {
                 self.control(ctx, "select_audio_track", move |p| p.select_audio_track(id))
             }

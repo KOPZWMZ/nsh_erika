@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use erika::MediaRequest;
 
+use crate::core::frame_rate::FrameRate;
 use crate::core::player::{SubtitlePlacement, SubtitleTextStyle};
 use erika::danmaku::DanmakuLayoutConfig;
 #[cfg(feature = "escape-hatch")]
@@ -100,7 +101,7 @@ pub(crate) enum PlaybackCmd {
     Seek(Duration),
 }
 
-/// 设置类:都不改变"在播/不在播",但都会动 presenter 的内部状态。
+/// 设置类:都不改变"在播/不在播",但会动 presenter 或引擎的出帧状态。
 pub(crate) enum SettingsCmd {
     /// 倍速:要让音频环做 time-stretch(变速不变调)。
     Rate(f64),
@@ -108,6 +109,8 @@ pub(crate) enum SettingsCmd {
     Volume(f64),
     /// 静音:只把**输出**压到 0,**不改变**记住的音量值(取消静音即恢复)。
     Muted(bool),
+    /// 输出帧率目标(`Auto` 跟源 / 30 / 60)。只动引擎的 `frame_tick`,不动解码侧。
+    FrameRate(FrameRate),
     /// 选音轨(`None` = 关掉音频):presenter 会先 quiesce 再 flush 音频环。
     AudioTrack(Option<i64>),
     /// 选字幕轨(`None` = 关字幕):同上,会 flush 音频环。
@@ -122,17 +125,30 @@ pub(crate) enum DanmakuCmd {
     /// 总开关(引擎里做读改写,不会冲掉别的样式字段)。
     Enabled(bool),
     /// 追加一条弹幕轨(本地路径或 URL,解析在引擎线程上做)。
-    AddTrack { uri: String, name: String },
+    AddTrack {
+        uri: String,
+        name: String,
+    },
     /// 读改写:引擎拿当前 config、改、写回;UI 不用持有整包(否则会互相冲掉)。
     UpdateConfig(Box<dyn FnOnce(&mut DanmakuLayoutConfig) + Send>),
     /// 移除一条轨道。上游返回 `bool`(找不到就是 false),失败会写进 `status().error`。
     RemoveTrack(u64),
     /// 单轨开关(不影响总开关 `Enabled`)。
-    TrackEnabled { track_id: u64, enabled: bool },
+    TrackEnabled {
+        track_id: u64,
+        enabled: bool,
+    },
     /// 单轨偏移(微秒,正 = 这条弹幕整体晚出)。
-    TrackOffset { track_id: u64, offset_micros: i64 },
+    TrackOffset {
+        track_id: u64,
+        offset_micros: i64,
+    },
     /// 全局偏移(微秒):所有轨一起挪,等价于"字幕延迟"的弹幕版。
     GlobalOffset(i64),
+    SetViewport {
+        width: u32,
+        height: u32,
+    },
     /// 清空所有轨道。
     Clear,
 }

@@ -9,9 +9,10 @@
 //! cargo test --test state
 //! ```
 
+use nsh_erika::FrameRate;
 use nsh_erika::PlayerState;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 mod common;
 use common::*;
 /// 每个用例都会建一个 `ErikaPlayer`（内部会起引擎线程、建渲染资源）。
@@ -77,4 +78,27 @@ fn seek_stop_pause_without_media_are_noops() {
         "无媒体的命令不该写 error: {:?}",
         s.player.last_error()
     );
+}
+
+#[test]
+fn frame_rate_setting_round_trips_through_the_engine() {
+    let s = session(&LOCK);
+
+    // 默认跟源
+    assert_eq!(s.player.frame_rate(), FrameRate::Auto);
+
+    // 命令是排队执行的，等状态追上来。
+    s.player.set_frame_rate(FrameRate::Fps30);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while s.player.frame_rate() != FrameRate::Fps30 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(s.player.frame_rate(), FrameRate::Fps30);
+
+    s.player.set_frame_rate(FrameRate::Fps60);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while s.player.frame_rate() != FrameRate::Fps60 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(s.player.frame_rate(), FrameRate::Fps60);
 }

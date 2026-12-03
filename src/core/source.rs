@@ -130,6 +130,15 @@ pub(crate) struct FrameSlot {
     /// 放这里而不是 `ErikaStatus`：它是**帧的元信息**，控件每帧都要，而状态通道的语义是
     /// "变了才发"。一次写 + 每帧原子读，比每帧填结构体再判等便宜得多。
     video_size: AtomicU64,
+    /// 源的出帧间隔（微秒，0 = 还不知道）。
+    ///
+    /// 引擎按**解码器**的实际出帧算出来（`stats().decoded_video_frames` 的相邻增量），
+    /// 因此**与宿主拉多快无关**。控件用它决定拉取节奏：
+    /// 24fps 的片子就该 24 次/秒去要帧，而不是 60。
+    ///
+    /// 为什么不从"换帧间隔"推：那个节奏是宿主自己拉出来的，会自锁
+    /// （2026-12-02 实测锁死在 3v=50ms，24fps 被采成 20fps）。
+    source_frame_micros: AtomicU64,
 }
 
 impl FrameSlot {
@@ -139,10 +148,21 @@ impl FrameSlot {
             generation: AtomicU64::new(0),
             waker: Mutex::new(None),
             video_size: AtomicU64::new(0),
+            source_frame_micros: AtomicU64::new(0),
         }
     }
 
     /// 引擎侧：记下视频原始尺寸（`None` = 没有视频轨 / 还不知道）。
+    /// 当前源帧间隔（微秒，0 = 还不知道）。
+    pub(crate) fn source_frame_micros(&self) -> u64 {
+        self.source_frame_micros.load(Ordering::Relaxed)
+    }
+
+    /// 写源帧间隔（微秒）。引擎线程写，控件每帧读。
+    pub(crate) fn set_source_frame_micros(&self, micros: u64) {
+        self.source_frame_micros.store(micros, Ordering::Relaxed);
+    }
+
     pub(crate) fn set_video_size(&self, size: Option<(u32, u32)>) {
         let packed = size.map_or(0, |(w, h)| (u64::from(w) << 32) | u64::from(h));
         self.video_size.store(packed, Ordering::Release);

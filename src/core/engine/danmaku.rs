@@ -54,6 +54,7 @@ impl ErikaEngine {
                     );
                 }
             }
+            DanmakuCmd::SetViewport { .. } => {}
             DanmakuCmd::GlobalOffset(offset_micros) => {
                 self.presenter.set_danmaku_global_offset(offset_micros)
             }

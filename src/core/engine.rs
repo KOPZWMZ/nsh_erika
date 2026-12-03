@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::core::cmd::ErikaCmd;
+use crate::core::frame_rate::FrameRate;
 use crate::core::listener::ErikaEvent;
 use crate::core::player::{
     DanmakuDensity, DanmakuFilter, DanmakuPaint, DanmakuPlacement, DanmakuText, SubtitleSnapshot,
@@ -61,8 +62,8 @@ const KEEPALIVE_EVERY: Duration = Duration::from_millis(50);
 /// **Windows 的画面节奏**：引擎自泵、控件要帧闸（`windows/native_view.rs::REQUEST_EVERY`）、
 /// 空闲心跳（[`IDLE`]）三处都取它，改一处等于同时改三处 —— 它们的值必须相等。
 ///
-/// Linux 上**没有**这个概念：画面节奏由宿主帧时钟决定（GTK 每帧调 `request_frame`
-/// → `Wake`），[`IDLE`] 只负责"什么都不发生时看一眼"。
+/// Linux 上**没有**这个自泵：出帧由宿主帧时钟敲门（GTK 每帧调 `request_frame` → `Wake`），
+/// 渲不渲由 `frame_tick` 按 [`FrameRate`] 决定，[`IDLE`] 只负责"什么都不发生时看一眼"。
 ///
 /// 这个数取 16ms（≈62.5Hz）而不是 10ms 或 17ms：Windows 没有宿主 tick，全靠这条泵；
 /// 略高于 60 好过略低于（17ms = 58.8Hz 会掉到 60 以下），而场景没变时上游
@@ -100,41 +101,130 @@ fn pump_every() -> Duration {
 /// 一次 `elapsed()` 判断，不额外唤醒任何东西。和上游的 `PositionChanged` 解耦的好处是：
 /// 进度通道的可用性不再取决于"erika 会不会发某个事件、多久发一条"。
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
-/// 一个**节拍**:记录"上一次是什么时候" + 自己的周期,只回答"到点没有"。
+// ──────────────────────────── 出帧节流：策略 ────────────────────────────
+//
+// 周期取多少由 [`FrameRate`] 决定（机制：相位累加、到点判断、改周期，都在下面的 `Tick`）：
+//
+// - `Auto`：按源节奏 —— 宿主是 60Hz，内容是 24fps 的。若每个 tick 都渲：
+//   - 同样的画面被重新渲染 + 重新拷贝 60 次/秒，GPU 白烧 2.5 倍（实测 80~90% vs 48%）；
+//   - 60 次发布里只有 24 次真内容，采样相位一直漂，3:2 节奏被打乱成 2/3/2/4，
+//     眼睛看到的就是"一跳一跳"（2026-12-02 的定位过程见 dev_doc/frame-pacing.md）。
+//   所以周期 = 源间隔 × 0.95（略微超前，保证新帧到的时候已经问过它），夹在 FASTEST..SLOWEST；
+// - `Fps30` / `Fps60`：调用方显式选择固定节奏，覆盖上面的默认。合成模式下弹幕跟这个
+//   节奏走，所以"要 60 弹幕"就是选 `Fps60`。
+
+/// 出帧周期的下限（= 60Hz）。再快没有意义：宿主最密也就一个刷新周期一次。
+const FASTEST: Duration = Duration::from_nanos(16_666_667);
+/// 出帧周期的上限。慢于 20fps 就没道理了（没有任何内容源比这更慢还值得播）。
+const SLOWEST: Duration = Duration::from_millis(50);
+/// 相对源节奏的提前量：略微超前，保证新帧到的时候我们已经问过它。
+const LEAD: f64 = 0.95;
+
+/// 由源的出帧间隔算出"引擎该多久渲一帧"（`FrameRate::Auto`）。
+fn interval_for_source(source_interval: Option<Duration>) -> Duration {
+    match source_interval {
+        Some(interval) => interval.mul_f64(LEAD).clamp(FASTEST, SLOWEST),
+        // 还没测出来（刚开播）：按最快来，等估计出来再收。
+        None => FASTEST,
+    }
+}
+
+/// 固定 30fps 的周期（60Hz 宿主上正好两拍）。
+const THIRTY_FPS: Duration = Duration::from_nanos(33_333_333);
+
+/// 按**设置**算"引擎多久渲一帧"。
 ///
-/// 它**不调度、不唤醒** —— 驱动者是引擎循环(`run`),循环本来就每隔
-/// [`IDLE`](IDLE) 醒一次(16ms),到点判断只是一次 `elapsed()`
-/// 的纯算术。所以:
+/// - `Auto`：跟源的出帧节奏（`interval_for_source`）；
+/// - `Fps30` / `Fps45` / `Fps60`：固定目标，不再看源。
 ///
-/// - 节拍的**最小粒度 = [`IDLE`](IDLE)(16ms)**,想要比它更密的节奏(比如 200Hz 的某些仪器量),
-///   这个类型帮不了你,那要换驱动方式;
-/// - 每个不同频率各持**一个** `Tick`(现在是 `keepalive` 与 `progress`),它们共享同一次
-///   循环唤醒,互不影响。
+/// 固定值是**目标/上限**：源没有新帧时 `export_frame_dmabuf` 仍可能返回 `None`，
+/// 宿主刷新率低于目标时也会被 host tick 限制。
+fn frame_interval(rate: FrameRate, source_interval: Option<Duration>) -> Duration {
+    match rate {
+        FrameRate::Auto => interval_for_source(source_interval),
+        FrameRate::Fps30 => THIRTY_FPS,
+        FrameRate::Fps60 => FASTEST,
+    }
+}
+
+/// 一个**节拍**：按固定周期回答"到点没有"，周期可以中途改。
 ///
-/// 为什么是 `due` + `mark` 两步,而不是"`due()` 返回 true 就自动重置":有的节拍必须在
-/// **真干完活之后**才重置 —— `keepalive_pump` 在没媒体 / 没在播时会提前返回,那一次机会
-/// 不能被吃掉,否则开播后要白等一个周期才泵第一下。反过来,"到期就 `mark` 再试发"也对
-/// (进度通道就是:值没变由判等静默)。两种语义都留在调用方,这个类型只管记账。
+/// 它**不调度、不唤醒** —— 驱动者是引擎循环(`run`)，循环本来就每隔
+/// [`IDLE`] 醒一次（16ms），到点判断只是一次比较。所以：
+///
+/// - 最小粒度 = [`IDLE`]（16ms）；
+/// - 每个不同频率各持**一个** `Tick`（`keepalive` / `progress` / `frame`），
+///   共享同一次循环唤醒，互不影响。
+///
+/// ## 为什么是"计划时间累加"而不是"距上次干活多久"
+///
+/// 早先的实现存的是 `last`，`due()` 判 `last.elapsed() >= every`、`mark()` 把 `last`
+/// 重置到现实时刻。那样每隔一次就被循环网格**向上取整**：要 39.6ms 的周期，落在
+/// 16.7ms 的网格上永远变成 50ms —— 24fps 被压成 20fps，画面上是"每帧固定停 3 个 vsync"
+/// 的规律跳变（2026-12-02 实测踩过一次）。
+///
+/// 现在存的是**下一次该到点的时刻**（相位），`mark()` 在计划时间上累加一个周期。
+/// 这样 24fps ⇒ 50/33/50/33 交替，正好是 60Hz 上的 3:2。
+///
+/// 落后超过一个周期（机器卡了一下、窗口被遮挡）只补一次并重新对齐，不会爆发式补跑。
+///
+/// `due` + `mark` 仍然是两步：有的节拍必须在**真干完活之后**才 mark ——
+/// `keepalive_pump` 在没媒体 / 没在播时会提前返回，那一次机会不能被吃掉。
 #[derive(Clone, Copy)]
 pub(super) struct Tick {
     every: Duration,
-    last: Instant,
+    /// 下一次该到点的时刻（相位）。累加，不从现实时刻重算。
+    next: Instant,
 }
 
 impl Tick {
     pub(super) fn new(every: Duration) -> Self {
         Self {
             every,
-            last: Instant::now(),
+            next: Instant::now(),
         }
     }
-    /// 到点没有。纯算术,**不重置**。
-    pub(super) fn due(&self) -> bool {
-        self.last.elapsed() >= self.every
+
+    pub(super) fn every(&self) -> Duration {
+        self.every
     }
-    /// 记一拍:这一轮已经把活干完了。
+
+    /// 到点没有。纯算术，**不重置**。
+    pub(super) fn due(&self) -> bool {
+        self.due_at(Instant::now())
+    }
+
+    /// 记一拍：在**计划时间上**推一个周期。
     pub(super) fn mark(&mut self) {
-        self.last = Instant::now();
+        self.mark_at(Instant::now());
+    }
+
+    /// 改周期。**保留相位**：已经排好的那一次不动，只是之后每次推的间隔变了。
+    ///
+    /// 如果相位已经落在过去（比如刚从 16.7ms 收到 39.6ms，而下一次本来就在 5ms 后），
+    /// 就顺延到"现在 + 新周期"，避免改周期瞬间挤出一串到点。
+    pub(super) fn set_every(&mut self, every: Duration) {
+        self.set_every_at(every, Instant::now());
+    }
+
+    fn due_at(&self, now: Instant) -> bool {
+        now >= self.next
+    }
+
+    fn mark_at(&mut self, now: Instant) {
+        let mut next = self.next + self.every;
+        if next <= now {
+            // 落后太多：只补一次，然后重新对齐。
+            next = now + self.every;
+        }
+        self.next = next;
+    }
+
+    fn set_every_at(&mut self, every: Duration, now: Instant) {
+        self.every = every;
+        if self.next <= now {
+            self.next = now + every;
+        }
     }
 }
 
@@ -162,6 +252,7 @@ pub(crate) struct ErikaEngine {
     /// `send_replace`(**无条件通知**),所以这里得自己判等,否则每条命令都白唤醒一次。
     last_progress: ErikaProgress,
     /// `NSH_ERIKA_TRACE=1` 时每秒打一行"引擎醒了多少次"(诊断用)
+    // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
     tick_probe: Option<crate::core::trace::RateProbe>,
     /// 本机**没有可用的出帧路径**（导出失败或控件侧导入失败）。
     ///
@@ -169,6 +260,15 @@ pub(crate) struct ErikaEngine {
     /// 它同时**就是门卫**：置上之后 `pump_frame` 不再调导出，所以不会重复失败、
     /// 也就不需要额外的"已报告"标记。原因只进日志和 `error`，不留在字段里。
     video_unavailable: bool,
+    /// **出帧节流**：周期由 [`FrameRate`] 决定（`Auto` 跟源，30/60 固定），主循环里更新。
+    ///
+    /// 宿主每个 tick 都可以来要帧；渲不渲由这个节拍说了算（`pump_frame` 开头的闸门）。
+    ///
+    /// 初值取 [`IDLE`]（16ms）= "每轮都渲"：刚开播时还没有源帧率估计，
+    /// 这时候迟到一帧比早到一帧糟，所以先按最密来，之后按设置收紧。
+    frame_tick: Tick,
+    /// 输出帧率目标。`SettingsCmd::FrameRate` 改它，`frame_interval` 读它。
+    frame_rate: FrameRate,
     /// 保活泵失败过。`render_tick` 会继续重试（可能只是一次瞬时错误），
     /// 所以这是**边沿**标记：失败记一次、成功就复位，日志不刷屏。
     keepalive_failed: bool,
@@ -181,7 +281,16 @@ pub(crate) struct ErikaEngine {
     #[cfg(target_os = "windows")]
     surface_metrics: Option<(u32, u32, f64)>,
     /// 诊断（`NSH_ERIKA_TRACE=1`）：每 60 次出帧一行各阶段耗时，实现在 `trace.rs`。
+    // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
     timings_probe: Option<crate::core::trace::TimingsProbe>,
+
+    /// 源出帧速率的统计窗口：`(窗口起点, 窗口起点时的解码帧数)`。
+    ///
+    /// ⚠️ 必须是**固定时间窗口**，不能拿"两次观测之间的增量"：
+    /// 观测时刻由宿主拉取节奏决定，拉得慢时一次跨过 1 帧却已经过了 50ms，
+    /// 会算成"每帧 50ms"，然后越推越慢（2026-12-02 实测：自锁在 20fps / 全部 3v）。
+    /// 用 Δ帧数/Δt 在 500ms 窗口上统计，采样时刻就不影响结果。
+    source_window: Option<(std::time::Instant, u64)>,
 }
 impl ErikaEngine {
     pub(crate) fn new(frames: Arc<FrameSlot>, request: Arc<Request>) -> Self {
@@ -199,7 +308,10 @@ impl ErikaEngine {
             video_unavailable: false,
             keepalive_failed: false,
             timings_probe: crate::core::trace::TimingsProbe::from_env(),
+            source_window: None,
             last_rendered: false,
+            frame_tick: Tick::new(IDLE),
+            frame_rate: FrameRate::Auto,
             keepalive: Tick::new(pump_every()),
             progress: Tick::new(PROGRESS_EVERY),
             last_progress,
@@ -283,6 +395,7 @@ impl ErikaEngine {
             ),
             volume: self.presenter.volume() as f32,
             muted: self.presenter.muted(),
+            frame_rate: self.frame_rate,
             danmaku: {
                 let config = self.presenter.danmaku_config().cloned().unwrap_or_default();
                 // 样式分组:读侧与写侧共用同一批类型(`player/danmaku.rs` 的分组表)。
@@ -396,6 +509,17 @@ impl ThreadActor for ErikaEngine {
                 _ => break,                    // CmdWait 是 non_exhaustive，留个兜底
             };
 
+            // 出帧节流的周期按**设置**算（`Auto` 跟源，30/60 固定）。源帧率估计每 500ms
+            // 更新一次，这里每轮比一次；变了才改（`set_every` 保留相位，不会挤出一串到点）。
+            let source_interval = {
+                let micros = self.frames.source_frame_micros();
+                (micros > 0).then(|| Duration::from_micros(micros))
+            };
+            let interval = frame_interval(self.frame_rate, source_interval);
+            if interval != self.frame_tick.every() {
+                self.frame_tick.set_every(interval);
+            }
+
             if pump && let Some(reason) = self.pump_frame() {
                 self.fail(&ctx, reason);
             }
@@ -446,4 +570,142 @@ fn video_size_of(presenter: &PresenterRuntime) -> Option<(u32, u32)> {
         .into_iter()
         .find(|track| track.kind == erika::TrackKind::Video && track.width > 0)
         .map(|track| (track.width, track.height))
+}
+#[cfg(test)]
+mod tick_tests {
+    //! 锁住"计划时间累加"：24fps 的节拍必须是 50/33 交替，不能是全 50。
+    //!
+    //! 这条测试的存在理由：`Tick` 一旦退回"距上次干活多久"的实现，
+    //! 24fps 会被网格压成 20fps，而**所有帧率数字看起来都还是对的**（60 次 tick、
+    //! 没有 dropped），只有画面在规律地跳。
+
+    use super::*;
+
+    const VSYNC: Duration = Duration::from_nanos(16_666_667);
+
+    /// 在 60Hz 循环网格上跑 `ticks` 个唤醒，返回哪些是"到点"。
+    fn simulate(tick: &mut Tick, ticks: u32) -> Vec<u32> {
+        let start = Instant::now();
+        let mut due_at_tick = Vec::new();
+        for index in 0..ticks {
+            let now = start + VSYNC * index;
+            if tick.due_at(now) {
+                tick.mark_at(now);
+                due_at_tick.push(index);
+            }
+        }
+        due_at_tick
+    }
+
+    #[test]
+    fn a_24fps_tick_alternates_three_and_two_vsyncs() {
+        // 24fps 的间隔（策略层的 0.95 提前量由 `interval_for_source` 施加，
+        // 这里直接给 39.58ms，和实际用的一致）。
+        let mut tick = Tick::new(Duration::from_nanos(41_666_667).mul_f64(0.95));
+        let hits = simulate(&mut tick, 240); // 4 秒
+        let gaps: Vec<u32> = hits.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(
+            gaps.iter().all(|gap| *gap == 2 || *gap == 3),
+            "出现了非 3:2 的间隔：{gaps:?}"
+        );
+        assert!(
+            gaps.contains(&2) && gaps.contains(&3),
+            "不是 3:2 交替：{gaps:?}"
+        );
+        let per_second = hits.len() as f64 / 4.0;
+        assert!(
+            (22.0..=26.0).contains(&per_second),
+            "每秒钟拍数 {per_second:.1} 偏离 24"
+        );
+    }
+
+    #[test]
+    fn the_interval_is_clamped_to_sane_bounds() {
+        // 120fps 的源也不要密于一个刷新周期
+        assert_eq!(interval_for_source(Some(Duration::from_millis(8))), FASTEST);
+        // 太慢的源（5fps 的幻灯片）也不慢于 20fps
+        assert_eq!(
+            interval_for_source(Some(Duration::from_millis(200))),
+            SLOWEST
+        );
+        // 还不知道源节奏时按最快
+        assert_eq!(interval_for_source(None), FASTEST);
+    }
+
+    #[test]
+    fn a_24fps_source_gets_its_interval_with_a_lead() {
+        // 41.67ms × 0.95 ≈ 39.6ms
+        let interval = interval_for_source(Some(Duration::from_nanos(41_666_667)));
+        assert!(
+            (39..=40).contains(&interval.as_millis()),
+            "24fps 的节流周期是 {}ms",
+            interval.as_millis()
+        );
+    }
+
+    #[test]
+    fn a_long_stall_catches_up_once() {
+        let mut tick = Tick::new(Duration::from_millis(41));
+        let start = Instant::now();
+        assert!(tick.due_at(start));
+        tick.mark_at(start);
+        // 卡了 500ms 之后：只补一次，随后重新对齐
+        let late = start + Duration::from_millis(500);
+        assert!(tick.due_at(late));
+        tick.mark_at(late);
+        assert!(!tick.due_at(late + Duration::from_millis(16)));
+    }
+
+    #[test]
+    fn changing_the_period_keeps_the_phase_and_does_not_burst() {
+        let mut tick = Tick::new(VSYNC);
+        let start = Instant::now();
+        assert!(tick.due_at(start));
+        tick.mark_at(start);
+        // 收紧到 24fps 的间隔：已经排好的下一次不该立刻到点挤出来
+        tick.set_every_at(Duration::from_millis(39), start);
+        assert!(!tick.due_at(start + Duration::from_millis(16)));
+        assert!(tick.due_at(start + Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn fixed_rates_ignore_the_source_interval() {
+        let source = Some(Duration::from_nanos(41_666_667));
+        assert_eq!(frame_interval(FrameRate::Fps30, source), THIRTY_FPS);
+        assert_eq!(frame_interval(FrameRate::Fps60, source), FASTEST);
+        // 没有源估计时也是固定值，不会退回 IDLE。
+        assert_eq!(frame_interval(FrameRate::Fps30, None), THIRTY_FPS);
+        assert_eq!(frame_interval(FrameRate::Fps60, None), FASTEST);
+    }
+
+    #[test]
+    fn auto_follows_the_source_and_falls_back_to_fastest() {
+        let source = Some(Duration::from_nanos(41_666_667));
+        assert_eq!(
+            frame_interval(FrameRate::Auto, source),
+            interval_for_source(source)
+        );
+        assert_eq!(frame_interval(FrameRate::Auto, None), FASTEST);
+    }
+
+    #[test]
+    fn fixed_rates_land_on_the_expected_vsync_cadence() {
+        // 30fps 在 60Hz 上每两拍一帧
+        let mut tick = Tick::new(THIRTY_FPS);
+        let hits = simulate(&mut tick, 120);
+        let gaps: Vec<u32> = hits.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(
+            gaps.iter().all(|gap| *gap == 2),
+            "30fps 的间隔不是 2 拍：{gaps:?}"
+        );
+
+        // 60fps 每拍一帧
+        let mut tick = Tick::new(FASTEST);
+        let hits = simulate(&mut tick, 120);
+        let gaps: Vec<u32> = hits.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(
+            gaps.iter().all(|gap| *gap == 1),
+            "60fps 的间隔不是 1 拍：{gaps:?}"
+        );
+    }
 }
