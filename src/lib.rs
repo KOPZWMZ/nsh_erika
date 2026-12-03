@@ -157,6 +157,7 @@ compile_error!(
 );
 mod component;
 mod core;
+mod danmaku_core;
 #[cfg(target_os = "linux")]
 pub(crate) use linux as backend;
 #[cfg(target_os = "linux")]
@@ -289,6 +290,11 @@ pub use ::erika::PlayerState;
 /// **`erika_video_for(player)` = 句柄模式**（你给它一台引擎）。
 pub use component::{ErikaVideo, ErikaVideoElement, ErikaVideoProps, erika_video, erika_video_for};
 pub use core::player::ErikaPlayer;
+/// 独立弹幕层：复用 erika 的布局引擎、用 NSH Canvas 画的一层。
+///
+/// 和 `ErikaVideo` 自带的弹幕合成是两条路，**不要同时用**：独立模式请
+/// `player.danmaku().set_enabled(false)`，再把这个层盖在画面上。
+pub use danmaku_core::{ErikaDanmakuSession, danmaku_layer};
 /// 会话守卫：**引擎的唯一所有者**，`Drop` 即关机。**只在 `escape-hatch` 下导出。**
 ///
 /// 正常用法**拿不到它** —— 有组件时，守卫由 [`ErikaPlayer::new`] 装进句柄的票据、

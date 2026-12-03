@@ -128,6 +128,22 @@ fn interval_for_source(source_interval: Option<Duration>) -> Duration {
     }
 }
 
+/// 实验用：`NSH_ERIKA_FRAME_HZ=60` 时忽略源帧率估计，强制引擎按这个频率出帧。
+///
+/// ⚠️ 只用于单 widget 对照实验（60Hz 视频 + 60Hz 弹幕）；默认不设，行为不变。
+fn forced_frame_interval() -> Option<Duration> {
+    use std::sync::OnceLock;
+    static FORCED: OnceLock<Option<Duration>> = OnceLock::new();
+    *FORCED.get_or_init(|| {
+        std::env::var("NSH_ERIKA_FRAME_HZ")
+            .ok()?
+            .parse::<f64>()
+            .ok()
+            .filter(|hz| hz.is_finite() && *hz >= 1.0 && *hz <= 240.0)
+            .map(|hz| Duration::from_secs_f64(1.0 / hz))
+    })
+}
+
 /// 一个**节拍**：按固定周期回答"到点没有"，周期可以中途改。
 ///
 /// 它**不调度、不唤醒** —— 驱动者是引擎循环(`run`)，循环本来就每隔
@@ -206,104 +222,6 @@ impl Tick {
         if self.next <= now {
             self.next = now + every;
         }
-    }
-}
-
-#[cfg(test)]
-mod tick_tests {
-    //! 锁住"计划时间累加"：24fps 的节拍必须是 50/33 交替，不能是全 50。
-    //!
-    //! 这条测试的存在理由：`Tick` 一旦退回"距上次干活多久"的实现，
-    //! 24fps 会被网格压成 20fps，而**所有帧率数字看起来都还是对的**（60 次 tick、
-    //! 没有 dropped），只有画面在规律地跳。
-
-    use super::*;
-
-    const VSYNC: Duration = Duration::from_nanos(16_666_667);
-
-    /// 在 60Hz 循环网格上跑 `ticks` 个唤醒，返回哪些是"到点"。
-    fn simulate(tick: &mut Tick, ticks: u32) -> Vec<u32> {
-        let start = Instant::now();
-        let mut due_at_tick = Vec::new();
-        for index in 0..ticks {
-            let now = start + VSYNC * index;
-            if tick.due_at(now) {
-                tick.mark_at(now);
-                due_at_tick.push(index);
-            }
-        }
-        due_at_tick
-    }
-
-    #[test]
-    fn a_24fps_tick_alternates_three_and_two_vsyncs() {
-        // 24fps 的间隔（策略层的 0.95 提前量由 `interval_for_source` 施加，
-        // 这里直接给 39.58ms，和实际用的一致）。
-        let mut tick = Tick::new(Duration::from_nanos(41_666_667).mul_f64(0.95));
-        let hits = simulate(&mut tick, 240); // 4 秒
-        let gaps: Vec<u32> = hits.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        assert!(
-            gaps.iter().all(|gap| *gap == 2 || *gap == 3),
-            "出现了非 3:2 的间隔：{gaps:?}"
-        );
-        assert!(
-            gaps.contains(&2) && gaps.contains(&3),
-            "不是 3:2 交替：{gaps:?}"
-        );
-        let per_second = hits.len() as f64 / 4.0;
-        assert!(
-            (22.0..=26.0).contains(&per_second),
-            "每秒钟拍数 {per_second:.1} 偏离 24"
-        );
-    }
-
-    #[test]
-    fn the_interval_is_clamped_to_sane_bounds() {
-        // 120fps 的源也不要密于一个刷新周期
-        assert_eq!(interval_for_source(Some(Duration::from_millis(8))), FASTEST);
-        // 太慢的源（5fps 的幻灯片）也不慢于 20fps
-        assert_eq!(
-            interval_for_source(Some(Duration::from_millis(200))),
-            SLOWEST
-        );
-        // 还不知道源节奏时按最快
-        assert_eq!(interval_for_source(None), FASTEST);
-    }
-
-    #[test]
-    fn a_24fps_source_gets_its_interval_with_a_lead() {
-        // 41.67ms × 0.95 ≈ 39.6ms
-        let interval = interval_for_source(Some(Duration::from_nanos(41_666_667)));
-        assert!(
-            (39..=40).contains(&interval.as_millis()),
-            "24fps 的节流周期是 {}ms",
-            interval.as_millis()
-        );
-    }
-
-    #[test]
-    fn a_long_stall_catches_up_once() {
-        let mut tick = Tick::new(Duration::from_millis(41));
-        let start = Instant::now();
-        assert!(tick.due_at(start));
-        tick.mark_at(start);
-        // 卡了 500ms 之后：只补一次，随后重新对齐
-        let late = start + Duration::from_millis(500);
-        assert!(tick.due_at(late));
-        tick.mark_at(late);
-        assert!(!tick.due_at(late + Duration::from_millis(16)));
-    }
-
-    #[test]
-    fn changing_the_period_keeps_the_phase_and_does_not_burst() {
-        let mut tick = Tick::new(VSYNC);
-        let start = Instant::now();
-        assert!(tick.due_at(start));
-        tick.mark_at(start);
-        // 收紧到 24fps 的间隔：已经排好的下一次不该立刻到点挤出来
-        tick.set_every_at(Duration::from_millis(39), start);
-        assert!(!tick.due_at(start + Duration::from_millis(16)));
-        assert!(tick.due_at(start + Duration::from_millis(40)));
     }
 }
 
@@ -590,7 +508,8 @@ impl ThreadActor for ErikaEngine {
                 let micros = self.frames.source_frame_micros();
                 (micros > 0).then(|| Duration::from_micros(micros))
             };
-            let interval = interval_for_source(source_interval);
+            let interval =
+                forced_frame_interval().unwrap_or_else(|| interval_for_source(source_interval));
             if interval != self.frame_tick.every() {
                 self.frame_tick.set_every(interval);
             }
@@ -645,4 +564,101 @@ fn video_size_of(presenter: &PresenterRuntime) -> Option<(u32, u32)> {
         .into_iter()
         .find(|track| track.kind == erika::TrackKind::Video && track.width > 0)
         .map(|track| (track.width, track.height))
+}
+#[cfg(test)]
+mod tick_tests {
+    //! 锁住"计划时间累加"：24fps 的节拍必须是 50/33 交替，不能是全 50。
+    //!
+    //! 这条测试的存在理由：`Tick` 一旦退回"距上次干活多久"的实现，
+    //! 24fps 会被网格压成 20fps，而**所有帧率数字看起来都还是对的**（60 次 tick、
+    //! 没有 dropped），只有画面在规律地跳。
+
+    use super::*;
+
+    const VSYNC: Duration = Duration::from_nanos(16_666_667);
+
+    /// 在 60Hz 循环网格上跑 `ticks` 个唤醒，返回哪些是"到点"。
+    fn simulate(tick: &mut Tick, ticks: u32) -> Vec<u32> {
+        let start = Instant::now();
+        let mut due_at_tick = Vec::new();
+        for index in 0..ticks {
+            let now = start + VSYNC * index;
+            if tick.due_at(now) {
+                tick.mark_at(now);
+                due_at_tick.push(index);
+            }
+        }
+        due_at_tick
+    }
+
+    #[test]
+    fn a_24fps_tick_alternates_three_and_two_vsyncs() {
+        // 24fps 的间隔（策略层的 0.95 提前量由 `interval_for_source` 施加，
+        // 这里直接给 39.58ms，和实际用的一致）。
+        let mut tick = Tick::new(Duration::from_nanos(41_666_667).mul_f64(0.95));
+        let hits = simulate(&mut tick, 240); // 4 秒
+        let gaps: Vec<u32> = hits.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(
+            gaps.iter().all(|gap| *gap == 2 || *gap == 3),
+            "出现了非 3:2 的间隔：{gaps:?}"
+        );
+        assert!(
+            gaps.contains(&2) && gaps.contains(&3),
+            "不是 3:2 交替：{gaps:?}"
+        );
+        let per_second = hits.len() as f64 / 4.0;
+        assert!(
+            (22.0..=26.0).contains(&per_second),
+            "每秒钟拍数 {per_second:.1} 偏离 24"
+        );
+    }
+
+    #[test]
+    fn the_interval_is_clamped_to_sane_bounds() {
+        // 120fps 的源也不要密于一个刷新周期
+        assert_eq!(interval_for_source(Some(Duration::from_millis(8))), FASTEST);
+        // 太慢的源（5fps 的幻灯片）也不慢于 20fps
+        assert_eq!(
+            interval_for_source(Some(Duration::from_millis(200))),
+            SLOWEST
+        );
+        // 还不知道源节奏时按最快
+        assert_eq!(interval_for_source(None), FASTEST);
+    }
+
+    #[test]
+    fn a_24fps_source_gets_its_interval_with_a_lead() {
+        // 41.67ms × 0.95 ≈ 39.6ms
+        let interval = interval_for_source(Some(Duration::from_nanos(41_666_667)));
+        assert!(
+            (39..=40).contains(&interval.as_millis()),
+            "24fps 的节流周期是 {}ms",
+            interval.as_millis()
+        );
+    }
+
+    #[test]
+    fn a_long_stall_catches_up_once() {
+        let mut tick = Tick::new(Duration::from_millis(41));
+        let start = Instant::now();
+        assert!(tick.due_at(start));
+        tick.mark_at(start);
+        // 卡了 500ms 之后：只补一次，随后重新对齐
+        let late = start + Duration::from_millis(500);
+        assert!(tick.due_at(late));
+        tick.mark_at(late);
+        assert!(!tick.due_at(late + Duration::from_millis(16)));
+    }
+
+    #[test]
+    fn changing_the_period_keeps_the_phase_and_does_not_burst() {
+        let mut tick = Tick::new(VSYNC);
+        let start = Instant::now();
+        assert!(tick.due_at(start));
+        tick.mark_at(start);
+        // 收紧到 24fps 的间隔：已经排好的下一次不该立刻到点挤出来
+        tick.set_every_at(Duration::from_millis(39), start);
+        assert!(!tick.due_at(start + Duration::from_millis(16)));
+        assert!(tick.due_at(start + Duration::from_millis(40)));
+    }
 }

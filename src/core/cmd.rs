@@ -122,17 +122,30 @@ pub(crate) enum DanmakuCmd {
     /// 总开关(引擎里做读改写,不会冲掉别的样式字段)。
     Enabled(bool),
     /// 追加一条弹幕轨(本地路径或 URL,解析在引擎线程上做)。
-    AddTrack { uri: String, name: String },
+    AddTrack {
+        uri: String,
+        name: String,
+    },
     /// 读改写:引擎拿当前 config、改、写回;UI 不用持有整包(否则会互相冲掉)。
     UpdateConfig(Box<dyn FnOnce(&mut DanmakuLayoutConfig) + Send>),
     /// 移除一条轨道。上游返回 `bool`(找不到就是 false),失败会写进 `status().error`。
     RemoveTrack(u64),
     /// 单轨开关(不影响总开关 `Enabled`)。
-    TrackEnabled { track_id: u64, enabled: bool },
+    TrackEnabled {
+        track_id: u64,
+        enabled: bool,
+    },
     /// 单轨偏移(微秒,正 = 这条弹幕整体晚出)。
-    TrackOffset { track_id: u64, offset_micros: i64 },
+    TrackOffset {
+        track_id: u64,
+        offset_micros: i64,
+    },
     /// 全局偏移(微秒):所有轨一起挪,等价于"字幕延迟"的弹幕版。
     GlobalOffset(i64),
+    SetViewport {
+        width: u32,
+        height: u32,
+    },
     /// 清空所有轨道。
     Clear,
 }
