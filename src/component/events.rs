@@ -142,7 +142,9 @@ impl From<ErikaProgress> for VideoProgress {
     fn from(progress: ErikaProgress) -> Self {
         Self {
             position_ms: progress.position.as_millis() as u64,
-            duration_ms: progress.duration.map(|duration| duration.as_millis() as u64),
+            duration_ms: progress
+                .duration
+                .map(|duration| duration.as_millis() as u64),
         }
     }
 }
@@ -258,7 +260,12 @@ pub(crate) fn wire(player: &ErikaPlayer, cx: Scope<VideoEvent>) {
 
 /// 全量轨道列表（`TracksChange` 的载荷）。
 fn tracks_of(player: &ErikaPlayer) -> Vec<VideoTrack> {
-    player.tracks().list().into_iter().map(VideoTrack::from).collect()
+    player
+        .tracks()
+        .list()
+        .into_iter()
+        .map(VideoTrack::from)
+        .collect()
 }
 
 #[cfg(test)]

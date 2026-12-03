@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::core::cmd::ErikaCmd;
+use crate::core::frame_rate::FrameRate;
 use crate::core::listener::ErikaEvent;
 use crate::core::player::{
     DanmakuDensity, DanmakuFilter, DanmakuPaint, DanmakuPlacement, DanmakuText, SubtitleSnapshot,
@@ -61,8 +62,8 @@ const KEEPALIVE_EVERY: Duration = Duration::from_millis(50);
 /// **Windows 的画面节奏**：引擎自泵、控件要帧闸（`windows/native_view.rs::REQUEST_EVERY`）、
 /// 空闲心跳（[`IDLE`]）三处都取它，改一处等于同时改三处 —— 它们的值必须相等。
 ///
-/// Linux 上**没有**这个概念：画面节奏由宿主帧时钟决定（GTK 每帧调 `request_frame`
-/// → `Wake`），[`IDLE`] 只负责"什么都不发生时看一眼"。
+/// Linux 上**没有**这个自泵：出帧由宿主帧时钟敲门（GTK 每帧调 `request_frame` → `Wake`），
+/// 渲不渲由 `frame_tick` 按 [`FrameRate`] 决定，[`IDLE`] 只负责"什么都不发生时看一眼"。
 ///
 /// 这个数取 16ms（≈62.5Hz）而不是 10ms 或 17ms：Windows 没有宿主 tick，全靠这条泵；
 /// 略高于 60 好过略低于（17ms = 58.8Hz 会掉到 60 以下），而场景没变时上游
@@ -102,15 +103,15 @@ fn pump_every() -> Duration {
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 // ──────────────────────────── 出帧节流：策略 ────────────────────────────
 //
-// 由源的出帧间隔算出"引擎该多久渲一帧"。机制（相位累加、到点判断、改周期）是
-// 下面的 `Tick`；这里只有"周期取多少"。
+// 周期取多少由 [`FrameRate`] 决定（机制：相位累加、到点判断、改周期，都在下面的 `Tick`）：
 //
-// 为什么要按源节奏，而不是宿主帧时钟：宿主是 60Hz，内容是 24fps 的。若每个 tick 都渲：
+// - `Auto`：按源节奏 —— 宿主是 60Hz，内容是 24fps 的。若每个 tick 都渲：
 //   - 同样的画面被重新渲染 + 重新拷贝 60 次/秒，GPU 白烧 2.5 倍（实测 80~90% vs 48%）；
 //   - 60 次发布里只有 24 次真内容，采样相位一直漂，3:2 节奏被打乱成 2/3/2/4，
 //     眼睛看到的就是"一跳一跳"（2026-12-02 的定位过程见 dev_doc/frame-pacing.md）。
-//
-// 所以周期 = 源间隔 × 0.95（略微超前，保证新帧到的时候已经问过它），夹在 FASTEST..SLOWEST。
+//   所以周期 = 源间隔 × 0.95（略微超前，保证新帧到的时候已经问过它），夹在 FASTEST..SLOWEST；
+// - `Fps30` / `Fps60`：调用方显式选择固定节奏，覆盖上面的默认。合成模式下弹幕跟这个
+//   节奏走，所以"要 60 弹幕"就是选 `Fps60`。
 
 /// 出帧周期的下限（= 60Hz）。再快没有意义：宿主最密也就一个刷新周期一次。
 const FASTEST: Duration = Duration::from_nanos(16_666_667);
@@ -119,7 +120,7 @@ const SLOWEST: Duration = Duration::from_millis(50);
 /// 相对源节奏的提前量：略微超前，保证新帧到的时候我们已经问过它。
 const LEAD: f64 = 0.95;
 
-/// 由源的出帧间隔算出"引擎该多久渲一帧"。
+/// 由源的出帧间隔算出"引擎该多久渲一帧"（`FrameRate::Auto`）。
 fn interval_for_source(source_interval: Option<Duration>) -> Duration {
     match source_interval {
         Some(interval) => interval.mul_f64(LEAD).clamp(FASTEST, SLOWEST),
@@ -128,20 +129,22 @@ fn interval_for_source(source_interval: Option<Duration>) -> Duration {
     }
 }
 
-/// 实验用：`NSH_ERIKA_FRAME_HZ=60` 时忽略源帧率估计，强制引擎按这个频率出帧。
+/// 固定 30fps 的周期（60Hz 宿主上正好两拍）。
+const THIRTY_FPS: Duration = Duration::from_nanos(33_333_333);
+
+/// 按**设置**算"引擎多久渲一帧"。
 ///
-/// ⚠️ 只用于单 widget 对照实验（60Hz 视频 + 60Hz 弹幕）；默认不设，行为不变。
-fn forced_frame_interval() -> Option<Duration> {
-    use std::sync::OnceLock;
-    static FORCED: OnceLock<Option<Duration>> = OnceLock::new();
-    *FORCED.get_or_init(|| {
-        std::env::var("NSH_ERIKA_FRAME_HZ")
-            .ok()?
-            .parse::<f64>()
-            .ok()
-            .filter(|hz| hz.is_finite() && *hz >= 1.0 && *hz <= 240.0)
-            .map(|hz| Duration::from_secs_f64(1.0 / hz))
-    })
+/// - `Auto`：跟源的出帧节奏（`interval_for_source`）；
+/// - `Fps30` / `Fps45` / `Fps60`：固定目标，不再看源。
+///
+/// 固定值是**目标/上限**：源没有新帧时 `export_frame_dmabuf` 仍可能返回 `None`，
+/// 宿主刷新率低于目标时也会被 host tick 限制。
+fn frame_interval(rate: FrameRate, source_interval: Option<Duration>) -> Duration {
+    match rate {
+        FrameRate::Auto => interval_for_source(source_interval),
+        FrameRate::Fps30 => THIRTY_FPS,
+        FrameRate::Fps60 => FASTEST,
+    }
 }
 
 /// 一个**节拍**：按固定周期回答"到点没有"，周期可以中途改。
@@ -257,13 +260,15 @@ pub(crate) struct ErikaEngine {
     /// 它同时**就是门卫**：置上之后 `pump_frame` 不再调导出，所以不会重复失败、
     /// 也就不需要额外的"已报告"标记。原因只进日志和 `error`，不留在字段里。
     video_unavailable: bool,
-    /// **出帧节流**：周期 = 源的出帧节奏（`interval_for_source`），主循环里跟着估计更新。
+    /// **出帧节流**：周期由 [`FrameRate`] 决定（`Auto` 跟源，30/60 固定），主循环里更新。
     ///
     /// 宿主每个 tick 都可以来要帧；渲不渲由这个节拍说了算（`pump_frame` 开头的闸门）。
     ///
     /// 初值取 [`IDLE`]（16ms）= "每轮都渲"：刚开播时还没有源帧率估计，
-    /// 这时候迟到一帧比早到一帧糟，所以先按最密来，500ms 后估计出来自动收紧。
+    /// 这时候迟到一帧比早到一帧糟，所以先按最密来，之后按设置收紧。
     frame_tick: Tick,
+    /// 输出帧率目标。`SettingsCmd::FrameRate` 改它，`frame_interval` 读它。
+    frame_rate: FrameRate,
     /// 保活泵失败过。`render_tick` 会继续重试（可能只是一次瞬时错误），
     /// 所以这是**边沿**标记：失败记一次、成功就复位，日志不刷屏。
     keepalive_failed: bool,
@@ -306,6 +311,7 @@ impl ErikaEngine {
             source_window: None,
             last_rendered: false,
             frame_tick: Tick::new(IDLE),
+            frame_rate: FrameRate::Auto,
             keepalive: Tick::new(pump_every()),
             progress: Tick::new(PROGRESS_EVERY),
             last_progress,
@@ -389,6 +395,7 @@ impl ErikaEngine {
             ),
             volume: self.presenter.volume() as f32,
             muted: self.presenter.muted(),
+            frame_rate: self.frame_rate,
             danmaku: {
                 let config = self.presenter.danmaku_config().cloned().unwrap_or_default();
                 // 样式分组:读侧与写侧共用同一批类型(`player/danmaku.rs` 的分组表)。
@@ -502,14 +509,13 @@ impl ThreadActor for ErikaEngine {
                 _ => break,                    // CmdWait 是 non_exhaustive，留个兜底
             };
 
-            // 出帧节流的周期跟着**源**走：估计每 500ms 更新一次，这里每轮比一次，
-            // 变了才改（`set_every` 保留相位，不会因为改周期挤出一串到点）。
+            // 出帧节流的周期按**设置**算（`Auto` 跟源，30/60 固定）。源帧率估计每 500ms
+            // 更新一次，这里每轮比一次；变了才改（`set_every` 保留相位，不会挤出一串到点）。
             let source_interval = {
                 let micros = self.frames.source_frame_micros();
                 (micros > 0).then(|| Duration::from_micros(micros))
             };
-            let interval =
-                forced_frame_interval().unwrap_or_else(|| interval_for_source(source_interval));
+            let interval = frame_interval(self.frame_rate, source_interval);
             if interval != self.frame_tick.every() {
                 self.frame_tick.set_every(interval);
             }
@@ -660,5 +666,46 @@ mod tick_tests {
         tick.set_every_at(Duration::from_millis(39), start);
         assert!(!tick.due_at(start + Duration::from_millis(16)));
         assert!(tick.due_at(start + Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn fixed_rates_ignore_the_source_interval() {
+        let source = Some(Duration::from_nanos(41_666_667));
+        assert_eq!(frame_interval(FrameRate::Fps30, source), THIRTY_FPS);
+        assert_eq!(frame_interval(FrameRate::Fps60, source), FASTEST);
+        // 没有源估计时也是固定值，不会退回 IDLE。
+        assert_eq!(frame_interval(FrameRate::Fps30, None), THIRTY_FPS);
+        assert_eq!(frame_interval(FrameRate::Fps60, None), FASTEST);
+    }
+
+    #[test]
+    fn auto_follows_the_source_and_falls_back_to_fastest() {
+        let source = Some(Duration::from_nanos(41_666_667));
+        assert_eq!(
+            frame_interval(FrameRate::Auto, source),
+            interval_for_source(source)
+        );
+        assert_eq!(frame_interval(FrameRate::Auto, None), FASTEST);
+    }
+
+    #[test]
+    fn fixed_rates_land_on_the_expected_vsync_cadence() {
+        // 30fps 在 60Hz 上每两拍一帧
+        let mut tick = Tick::new(THIRTY_FPS);
+        let hits = simulate(&mut tick, 120);
+        let gaps: Vec<u32> = hits.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(
+            gaps.iter().all(|gap| *gap == 2),
+            "30fps 的间隔不是 2 拍：{gaps:?}"
+        );
+
+        // 60fps 每拍一帧
+        let mut tick = Tick::new(FASTEST);
+        let hits = simulate(&mut tick, 120);
+        let gaps: Vec<u32> = hits.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(
+            gaps.iter().all(|gap| *gap == 1),
+            "60fps 的间隔不是 1 拍：{gaps:?}"
+        );
     }
 }

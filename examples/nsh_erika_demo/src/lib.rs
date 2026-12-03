@@ -21,15 +21,25 @@
 //! TEST_VIDEO=/path/to/video.mkv TEST_DANMAKU=/path/to/danmaku.json nsh run
 //! TEST_DANMAKU=off TEST_VIDEO=/path/to/video.mkv nsh run   # 不挂弹幕
 //! ```
+//!
+//! 弹幕两条路，默认第一条（引擎合成），用环境变量切到第二条做对照：
+//!
+//! ```sh
+//! # ① 引擎合成：presenter 把弹幕画进视频帧，M1 目标路径
+//! NSH_ERIKA_FRAME_RATE=60 TEST_VIDEO=... TEST_DANMAKU=... cargo run --release
+//!
+//! # ② 兄弟 Canvas：独立布局 worker + NSH Canvas，旧路径
+//! NSH_ERIKA_DANMAKU_MODE=canvas TEST_VIDEO=... TEST_DANMAKU=... cargo run --release
+//! ```
 
 use std::time::Duration;
 
-use nsh_base::{button, theme};
+use nsh_base::{button, nav_page, nav_stack, theme};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::element::stack;
 use nsh_core::prelude::*;
 use nsh_erika::simple::{CommandRequest, VideoCommand};
-use nsh_erika::{PlatformComponents, PlayerState, events::ErikaEvent};
+use nsh_erika::{FrameRate, PlatformComponents, PlayerState, events::ErikaEvent};
 
 /// The app's UI set (`nsh.json` `"rust"`): what a TSX entry may import from
 /// `nsh_erika_demo/native`.
@@ -316,6 +326,41 @@ pub fn ExternalPage() -> impl IntoElement {
     let danmaku_uri = test_danmaku();
     let overlay_probe_enabled = std::env::var("NSH_ERIKA_OVERLAY_PROBE")
         .is_ok_and(|value| !value.is_empty() && value != "0");
+    // 临时诊断：把视频舞台包进 koplay 那套 nav_stack/nav_page（Screen + backdrop），
+    // 用来复现"同样的片源/窗口，demo 60 顺、koplay 60 跳"的宿主层差异。
+    //   NSH_ERIKA_NAV_PROBE=1      → nav_stack + 1 页
+    //   NSH_ERIKA_NAV_PROBE=multi  → nav_stack + 3 个空页 + 播放页（模拟 koplay 的多页面栈）
+    let nav_probe = std::env::var("NSH_ERIKA_NAV_PROBE").ok();
+    let nav_probe_enabled = nav_probe
+        .as_deref()
+        .is_some_and(|value| !value.is_empty() && value != "0");
+    let nav_probe_multi = nav_probe
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case("multi"));
+    if nav_probe_enabled {
+        eprintln!(
+            "[demo] nav probe = {}（Screen/backdrop）",
+            if nav_probe_multi {
+                "nav_stack + 3 pages"
+            } else {
+                "nav_stack + 1 page"
+            }
+        );
+    }
+    // 弹幕两条路，对照用：
+    // - 默认（engine）：presenter 把弹幕合成进视频帧 —— M1 的目标路径；
+    // - `NSH_ERIKA_DANMAKU_MODE=canvas`：独立布局 worker + 兄弟 NSH Canvas —— 旧路径。
+    let canvas_danmaku = std::env::var("NSH_ERIKA_DANMAKU_MODE").is_ok_and(|value| {
+        value.eq_ignore_ascii_case("canvas") || value.eq_ignore_ascii_case("layer")
+    });
+    eprintln!(
+        "[demo] 弹幕模式 = {}",
+        if canvas_danmaku {
+            "canvas（兄弟层）"
+        } else {
+            "engine（presenter 合成）"
+        }
+    );
     let root = view().flex_col().flex_1().bg(move || theme().background);
     let back = {
         let pages = pages;
@@ -339,6 +384,9 @@ pub fn ExternalPage() -> impl IntoElement {
                 .child(bar().child(tap(|| "← 返回".to_string(), back)));
         }
     };
+    let frame_rate = test_frame_rate();
+    player.set_frame_rate(frame_rate);
+    eprintln!("[demo] 输出帧率 = {frame_rate}");
     eprintln!("[demo] ExternalPage 挂载：{}", Snapshot::now().line());
     cleanup(move || eprintln!("[demo] ExternalPage 卸载：引擎应该开始销毁"));
 
@@ -395,15 +443,15 @@ pub fn ExternalPage() -> impl IntoElement {
         }
     });
 
-    // 独立弹幕层：先建布局 worker，再 open（open 只清 presenter 的轨，不动这一层）。
+    // 给 canvas 模式建独立布局 worker；engine 模式不建，直接用 presenter 的轨。
     // 对照实验只画 Canvas 矩形，不需要弹幕 worker。
-    let danmaku_layer = if overlay_probe_enabled {
+    let canvas_layer = if overlay_probe_enabled || !canvas_danmaku {
         None
     } else {
         match nsh_erika::ErikaDanmakuSession::create() {
             Ok(layer) => Some(layer),
             Err(error) => {
-                eprintln!("[demo] 独立弹幕层起不来: {error}");
+                eprintln!("[demo] 独立弹幕层起不来，退回 presenter 合成: {error}");
                 None
             }
         }
@@ -413,12 +461,12 @@ pub fn ExternalPage() -> impl IntoElement {
     player.open(nsh_erika::MediaRequest::new(src.clone()));
     player.play();
     if !overlay_probe_enabled && danmaku_uri != "off" && !danmaku_uri.is_empty() {
-        if let Some(layer) = &danmaku_layer {
+        if let Some(layer) = &canvas_layer {
             // 独立层接管弹幕：关掉 presenter 的合成，否则会画两遍。
             player.danmaku().set_enabled(false);
             layer.add_track(danmaku_uri, "弹幕");
         } else {
-            // 独立层没起来时退回 presenter 的合成模式。
+            // 默认路径（或独立层没起来）：presenter 合成。
             player.danmaku().add_track(danmaku_uri, "弹幕");
         }
     }
@@ -485,13 +533,42 @@ pub fn ExternalPage() -> impl IntoElement {
     let video = nsh_erika::erika_video_for(player.clone()).flex_1();
     let stage = if overlay_probe_enabled {
         stack().flex_1().child(video).child(overlay_probe())
-    } else if let Some(layer) = danmaku_layer {
+    } else if let Some(layer) = canvas_layer {
         stack()
             .flex_1()
             .child(video)
             .child(nsh_erika::danmaku_layer(player.clone(), layer))
     } else {
         stack().flex_1().child(video)
+    };
+    // 复现 koplay：视频在 Screen 里（nav_stack/nav_page），而不是直接挂 window content。
+    let stage = if nav_probe_enabled {
+        let stack = nav_stack().flex_1();
+        let stack = if nav_probe_multi {
+            stack
+                .child(
+                    nav_page()
+                        .key("probe-home")
+                        .child(view().flex_1().bg(move || theme().background)),
+                )
+                .child(
+                    nav_page()
+                        .key("probe-browse")
+                        .child(view().flex_1().bg(move || theme().background)),
+                )
+                .child(
+                    nav_page()
+                        .key("probe-detail")
+                        .child(view().flex_1().bg(move || theme().background)),
+                )
+        } else {
+            stack
+        };
+        stack
+            .child(nav_page().key("probe-play").child(stage))
+            .into_element()
+    } else {
+        stage.into_element()
     };
 
     root.child(stage).child(
@@ -555,6 +632,8 @@ pub fn InternalPage() -> impl IntoElement {
     let volume = signal(1.0_f32);
     // 倍速在 0.5 / 1 / 1.5 / 2 之间循环
     let rate = signal(1.0_f64);
+    // 输出帧率：Auto → 30 → 45 → 60 循环；props 路线演示。
+    let frame_rate = signal(FrameRate::Auto);
 
     let toggle_playing = {
         let playing = playing;
@@ -585,6 +664,18 @@ pub fn InternalPage() -> impl IntoElement {
             })
         }
     };
+    let cycle_frame_rate = {
+        let frame_rate = frame_rate;
+        move || {
+            frame_rate.update(|rate| {
+                *rate = match *rate {
+                    FrameRate::Auto => FrameRate::Fps30,
+                    FrameRate::Fps30 => FrameRate::Fps60,
+                    FrameRate::Fps60 => FrameRate::Auto,
+                }
+            })
+        }
+    };
 
     let src = src.clone();
     view()
@@ -598,6 +689,7 @@ pub fn InternalPage() -> impl IntoElement {
                 .muted(move || muted.get())
                 .volume(move || volume.get())
                 .rate(move || rate.get())
+                .frame_rate(move || frame_rate.get())
                 .on_progress(move |progress: &nsh_erika::simple::VideoProgress| {
                     position.set(Duration::from_millis(progress.position_ms));
                     duration.set(progress.duration_ms.map(Duration::from_millis));
@@ -647,6 +739,10 @@ pub fn InternalPage() -> impl IntoElement {
                     toggle_muted,
                 ))
                 .child(tap(move || format!("倍速 {:.1}x", rate.get()), cycle_rate))
+                .child(tap(
+                    move || format!("帧率 {}", frame_rate.get()),
+                    cycle_frame_rate,
+                ))
                 .child(tap(|| "← 返回（销毁引擎）".to_string(), back))
                 .child(
                     text(move || {
@@ -674,6 +770,20 @@ fn test_video() -> String {
 /// 弹幕：`TEST_DANMAKU`，`off` = 不挂。
 fn test_danmaku() -> String {
     std::env::var("TEST_DANMAKU").unwrap_or_else(|_| "../../media/danmaku.json".to_string())
+}
+
+/// 输出帧率：`NSH_ERIKA_FRAME_RATE=auto|30|60`，默认 `auto`（跟视频源）。
+fn test_frame_rate() -> nsh_erika::FrameRate {
+    let Ok(value) = std::env::var("NSH_ERIKA_FRAME_RATE") else {
+        return nsh_erika::FrameRate::default();
+    };
+    match value.parse() {
+        Ok(rate) => rate,
+        Err(error) => {
+            eprintln!("[demo] {error}");
+            nsh_erika::FrameRate::default()
+        }
+    }
 }
 
 /// 一次进程级快照：**全部**线程名的直方图 + RSS。

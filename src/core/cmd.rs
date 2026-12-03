@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use erika::MediaRequest;
 
+use crate::core::frame_rate::FrameRate;
 use crate::core::player::{SubtitlePlacement, SubtitleTextStyle};
 use erika::danmaku::DanmakuLayoutConfig;
 #[cfg(feature = "escape-hatch")]
@@ -100,7 +101,7 @@ pub(crate) enum PlaybackCmd {
     Seek(Duration),
 }
 
-/// 设置类:都不改变"在播/不在播",但都会动 presenter 的内部状态。
+/// 设置类:都不改变"在播/不在播",但会动 presenter 或引擎的出帧状态。
 pub(crate) enum SettingsCmd {
     /// 倍速:要让音频环做 time-stretch(变速不变调)。
     Rate(f64),
@@ -108,6 +109,8 @@ pub(crate) enum SettingsCmd {
     Volume(f64),
     /// 静音:只把**输出**压到 0,**不改变**记住的音量值(取消静音即恢复)。
     Muted(bool),
+    /// 输出帧率目标(`Auto` 跟源 / 30 / 60)。只动引擎的 `frame_tick`,不动解码侧。
+    FrameRate(FrameRate),
     /// 选音轨(`None` = 关掉音频):presenter 会先 quiesce 再 flush 音频环。
     AudioTrack(Option<i64>),
     /// 选字幕轨(`None` = 关字幕):同上,会 flush 音频环。

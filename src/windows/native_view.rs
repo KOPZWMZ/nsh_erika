@@ -149,7 +149,7 @@ impl NativeComponent for ErikaView {
         let export = export_size(aspect, width, height);
 
         // 每次 draw 都更新几何 + 置"要画面"的旗标；**渲不渲由引擎的节流决定**
-        // （`core/engine.rs::frame_tick` = 源的出帧节奏）。和 Linux 是同一套。
+        // （`core/engine.rs::frame_tick`：按 `FrameRate` 设置）。和 Linux 是同一套。
         source.request_frame(FrameRequest { export, scale });
 
         // 取帧：代号变了（或者换了 dc = 设备重置过）才重建位图 —— 建一次要 QI +

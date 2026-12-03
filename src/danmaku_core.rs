@@ -60,10 +60,9 @@ impl ErikaDanmakuSession {
     pub fn create() -> Result<Self, String> {
         let prepared = Arc::new(RwLock::new(None));
         let actor_prepared = prepared.clone();
-        let engine = actor_lite::try_spawn_thread("danmaku", move || {
-            DanmakuEngine::new(actor_prepared)
-        })
-        .map_err(|error| format!("弹幕引擎启动失败: {error}"))?;
+        let engine =
+            actor_lite::try_spawn_thread("danmaku", move || DanmakuEngine::new(actor_prepared))
+                .map_err(|error| format!("弹幕引擎启动失败: {error}"))?;
         Ok(Self { engine, prepared })
     }
 
@@ -83,16 +82,9 @@ impl ErikaDanmakuSession {
     /// 查询 `media_time` 这一刻的可见弹幕；还没排过版时返回 `None`。
     ///
     /// Canvas 内部用的是同一个查询；单独开这个口，方便无头测试或别的渲染宿主。
-    pub fn frame_layout(
-        &self,
-        media_time: Duration,
-    ) -> Option<erika::danmaku::DanmakuFrameLayout> {
+    pub fn frame_layout(&self, media_time: Duration) -> Option<erika::danmaku::DanmakuFrameLayout> {
         let frame = self.prepared()?;
-        Some(
-            frame
-                .layout
-                .frame_layout(media_time, frame.generation),
-        )
+        Some(frame.layout.frame_layout(media_time, frame.generation))
     }
 
     /// 画布尺寸（逻辑点）。只在尺寸变化时发命令。

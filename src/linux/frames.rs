@@ -1,9 +1,12 @@
-//! 帧源 → `gtk::Picture`：tick 回调里请求帧、导入 dma-buf、贴上去。
+//! 帧源 → 自定义 `GtkWidget` 的纹理槽：tick 回调里请求帧、导入 dma-buf、交给 widget 重绘。
 //!
-//! 这是唯一"每个 tick 都在跑"的地方（`ErikaView` 的贴图 + 诊断探针）。
+//! 这是唯一"每个 tick 都在跑"的地方（纹理换入 + 诊断探针）。
 //!
 //! 出帧**只有一条路**：erika 导出线性 dma-buf，这里用 `GdkDmabufTexture` 导入。
 //! 没有 CPU 回读兜底（见 dev_doc §8），导不进来就没有画面。
+//!
+//! 这里只维护"当前 `GdkTexture`"（[`TextureSlot`]），怎么画由
+//! `native_view.rs` 的 `ErikaSurface::draw` 决定 —— 一个 widget / 一个 snapshot。
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -19,9 +22,15 @@ use crate::core::source::{FrameImage, FrameRequest, ViewSource, export_size};
 /// `DRM_FORMAT_ABGR8888`（内存里是 R,G,B,A，对应 erika 的 R8G8B8A8_UNORM）。
 const FOURCC_ABGR8888: u32 = 0x3432_4241;
 
-/// 把帧源绑在一张 `gtk::Picture` 上：绑上就开始每帧请帧、贴图；解绑就停。
+/// 控件当前该画的纹理。`FrameBinder` 写、`ErikaSurface::snapshot` 读，都在 UI 线程。
+pub(crate) type TextureSlot = Rc<RefCell<Option<gtk::gdk::Texture>>>;
+
+/// 把帧源绑在一个自定义 widget 上：绑上就开始每帧请帧、换纹理；解绑就停。
 pub(crate) struct FrameBinder {
-    picture: gtk::Picture,
+    /// 画面控件：tick 回调挂在它上面，换纹理后 `queue_draw()`。
+    widget: gtk::Widget,
+    /// 控件当前该画的纹理；和 `ErikaSurface::snapshot` 共享。
+    texture: TextureSlot,
     /// 正在显示的帧源（`bind` 成功时才有）。
     source: Option<ViewSource>,
     /// 当前 tick 回调还该不该活着：换绑 / 解绑时先置 `false`，旧回调自己 `Break`。
@@ -29,9 +38,10 @@ pub(crate) struct FrameBinder {
 }
 
 impl FrameBinder {
-    pub(crate) fn new(picture: &gtk::Picture) -> Self {
+    pub(crate) fn new(widget: gtk::Widget, texture: TextureSlot) -> Self {
         Self {
-            picture: picture.clone(),
+            widget,
+            texture,
             source: None,
             ticking: Rc::new(Cell::new(false)),
         }
@@ -65,7 +75,7 @@ impl FrameBinder {
         // erika 的导出池只有 3 个槽，底层 dma-buf 反复用；不复用时每帧都新建一个
         // `GdkDmabufTexture`，GSK 就得每帧重新做一次外部内存导入 —— 实测每来一张新纹理就
         // 掉一拍（冻结画面时 tick=60/s、stalls=0，一换纹理就掉）。
-        // 复用以后 GSK 只在 3 个对象之间轮换，每帧只剩下 `set_paintable + 重绘`。
+        // 复用以后 GSK 只在 3 个对象之间轮换，每帧只剩下"写纹理槽 + 重绘"。
         //
         // 没有开关：这是唯一正确的做法（新建一帧一个新对象纯属浪费），
         // 2026-12-02 收尾时把 `NSH_ERIKA_REUSE` 删了。
@@ -73,45 +83,31 @@ impl FrameBinder {
             Rc::new(RefCell::new(HashMap::new()));
         // 导出尺寸一变，底层缓冲就换成另一组（身份也是新的）—— 旧纹理全部作废，
         // 不清就会一直涨（每换一次尺寸留一批）。
+        //
+        // 键用 `export`（物理导出尺寸）而不是 widget 的逻辑尺寸：换片 / 改比例 /
+        // HiDPI 变化时，widget 尺寸可能不变，但导出尺寸已经变了。
         let cache_size = Rc::new(Cell::new((0u32, 0u32)));
-        // 拉取节奏 = **源的出帧节奏**（24fps 的片子就 24 次/秒），这是 Linux 的默认行为。
-        //
-        // 为什么：宿主是 60Hz 的帧时钟，一个 tick 要一帧的话，24fps 的视频也会被
-        // 重新渲染 + 重新拷 60 次/秒 —— GPU 白烧 2.5 倍（实测 80~90% vs Flutter 的 48%），
-        // 而且 60 次发布里混着 24 次真内容，采样相位一直在漂，2/3 节奏被打乱成 2/3/2/4，
-        // 眼睛看到的就是"规律地跳"。
-        //
-        // 源节奏从哪来：引擎线程用**解码器**的出帧增量在固定窗口上估出来
-        // （`FrameSlot::source_frame_micros`），与宿主拉多快无关；没测出来之前每个 tick 都要。
-        //
 
         // 导入失败之后**不再尝试**（没有兜底路径，重试只会每帧白建一次纹理）：
         // 置上就等于"这条路死了"，同时也就等于"只报一次"。
         let import_failed = Rc::new(Cell::new(false));
 
-        self.picture.add_tick_callback(move |picture, _clock| {
+        // tick 回调每帧写这个槽，widget 的 `snapshot` 读它。
+        let slot = self.texture.clone();
+
+        self.widget.add_tick_callback(move |widget, _clock| {
             let tick_started = Instant::now();
-            // 解绑了，或者播放句柄全被 drop 了：收工（回调在这里返回 `Break` 后，
-            // GTK 会把它连同捕获的帧源一起释放）。
-            if !ticking.get() || !source.is_alive() {
-                return gtk::glib::ControlFlow::Break;
-            }
-            // 导入已经证明不可用：收工（引擎那边也已经知道，见 `report_video_unavailable`）。
-            if import_failed.get() {
-                return gtk::glib::ControlFlow::Break;
-            }
-            let scale = picture.scale_factor() as f64;
-            let width = (picture.width() as f64 * scale).round().max(1.0) as u32;
-            let height = (picture.height() as f64 * scale).round().max(1.0) as u32;
+            let scale = widget.scale_factor() as f64;
+            let width = (widget.width() as f64 * scale).round().max(1.0) as u32;
+            let height = (widget.height() as f64 * scale).round().max(1.0) as u32;
             // 按**视频宽高比**出帧：exports 是视频比例在控件里的内接矩形，不是整块控件。
             // 两个好处：
             //   1. 少合成/少搬运一大截像素（竖版控件里放 16:9 的片子能省一半以上）；
             //   2. erika 拿这个尺寸当 libass 的 `PlayRes`，所以字幕按它排版后不会再被
             //      aspect-fit 拉伸 —— 非全屏时字幕变扁那个 bug 顺带没了。
             let export = export_size(source.video_aspect(), width, height);
-            // 钉住拉取频率时，没到点就**不向引擎要新帧**（画面沿用上一张）
             // 每个 tick 都更新几何 + 置"要画面"的旗标；**渲不渲由引擎的节流决定**
-            // （`core/engine.rs::frame_tick`，周期 = 源的出帧节奏）。
+            // （`core/engine.rs::frame_tick`：按 `FrameRate` 设置，Auto=源节奏，30/60=固定）。
             //
             // 为什么节流在引擎侧：宿主只有一个 60Hz 的帧时钟，拿它去猜"内容该多久一帧"
             // 要么被取整（24 → 20fps），要么要自己维护相位。引擎手里有解码器的真实出帧
@@ -135,13 +131,14 @@ impl FrameBinder {
                     source.video_aspect(),
                 );
             }
+            let mut changed = false;
             let mut swapped = false;
             if generation != painted.get() {
                 match image {
                     Some(image) => {
-                        if cache_size.get() != (width, height) {
+                        if cache_size.get() != export {
                             texture_cache.borrow_mut().clear();
-                            cache_size.set((width, height));
+                            cache_size.set(export);
                         }
                         let import_started = Instant::now();
                         let imported = match dmabuf_identity_of(&image) {
@@ -168,50 +165,56 @@ impl FrameBinder {
                             import_started.elapsed().as_micros() as u64,
                         );
                         match imported {
-                        Some(texture) => {
-                            swapped = true;
-                            if !first.get() {
-                                first.set(true);
-                                // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）（这条一次性日志也是临时的）
-                        if let Some(frame) = image.as_dmabuf(){
-                                log::info!(
-                                    "erika.video: 第一帧 dma-buf {}x{} stride={} offset={}",
-                                    frame.width(),
-                                    frame.height(),
-                                    frame.stride(),
-                                    frame.offset(),
-                                );
+                            Some(texture) => {
+                                *slot.borrow_mut() = Some(texture);
+                                changed = true;
+                                swapped = true;
+                                if !first.get() {
+                                    first.set(true);
+                                    // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）（这条一次性日志也是临时的）
+                                    if let Some(frame) = image.as_dmabuf() {
+                                        log::info!(
+                                            "erika.video: 第一帧 dma-buf {}x{} stride={} offset={}",
+                                            frame.width(),
+                                            frame.height(),
+                                            frame.stride(),
+                                            frame.offset(),
+                                        );
+                                    }
                                 }
                             }
-                            picture.set_paintable(Some(&texture));
-                            // 对象没变、内容变了：不主动重绘的话 GSK 可能判定"无变化"
-                            picture.queue_draw();
-                        }
-                        // 导入失败（GSK 后端接不了 dma-buf）：没有兜底路径。
-                        // 记下来（下一帧直接 Break）并告诉引擎；怎么办由调用者决定。
-                        None => {
-                            if !import_failed.replace(true) {
-                                log::warn!(
-                                    "erika.video: dma-buf 导入失败，这个宿主没有可用的出帧路径"
-                                );
-                                source.report_video_unavailable(
-                                    "GdkDmabufTexture 导入失败（GSK 后端接不了 dma-buf）".to_owned(),
-                                );
-                            }
+                            // 导入失败（GSK 后端接不了 dma-buf）：没有兜底路径。
+                            // 记下来（下一帧直接 Break）并告诉引擎；怎么办由调用者决定。
+                            None => {
+                                if !import_failed.replace(true) {
+                                    log::warn!(
+                                        "erika.video: dma-buf 导入失败，这个宿主没有可用的出帧路径"
+                                    );
+                                    source.report_video_unavailable(
+                                        "GdkDmabufTexture 导入失败（GSK 后端接不了 dma-buf）"
+                                            .to_owned(),
+                                    );
+                                }
                             }
                         }
-                    },
+                    }
                     // 代号前进但槽里没有帧 = 引擎 `FrameSlot::clear()` 过（`open` 换片 / `stop`）：
                     // 把画面撤掉。否则会停在上一帧，直到新片第一帧到达（可能几百 ms）。
                     //
                     // 暂停不会走到这里：那时引擎不 publish 也不 clear，代号压根不变。
                     None => {
-                        picture.set_paintable(None::<&gtk::gdk::Texture>);
+                        *slot.borrow_mut() = None;
+                        changed = true;
                         // 换片了，下一张就是新片的"第一帧"（日志再打一次，方便按片排查）。
                         first.set(false);
                     }
                 }
                 painted.set(generation);
+            }
+            // 换了纹理 / 撤了画面就重绘。放在这里 = 所有 borrow 都已释放；
+            // `queue_draw` 可能同步触发 snapshot，绝不能在 borrow_mut 里调。
+            if changed {
+                widget.queue_draw();
             }
             // 诊断（`NSH_ERIKA_TRACE=1`，实现在 `trace.rs`）
             if let Some(probe) = tick_probe.borrow_mut().as_mut() {
@@ -219,6 +222,27 @@ impl FrameBinder {
                 probe.note_busy(now.saturating_duration_since(tick_started));
                 if probe.tick(now, generation, swapped) {
                     probe.print(now);
+                }
+            }
+            // ⚠️ TEMP-PROBE 2026-12-04「音频提前量 A/B」：相邻两拍间隔 ≥25ms 就算掉了一拍
+            // （33ms = 丢 1 拍，50/67ms = 丢 2~4 拍）。收尾时删除。
+            // 判据永远是 **eprintln**：`log::info!` 在 NSH 宿主里没有 logger，会被静默丢掉。
+            {
+                static LAST_TICK: std::sync::Mutex<Option<std::time::Instant>> =
+                    std::sync::Mutex::new(None);
+                let now = std::time::Instant::now();
+                let previous = LAST_TICK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .replace(now);
+                let gap_ms = previous.map_or(0.0, |previous| {
+                    now.saturating_duration_since(previous).as_secs_f64() * 1000.0
+                });
+                if gap_ms >= 25.0 {
+                    let t_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_millis());
+                    eprintln!("[nsh-erika] 慢拍 t={t_ms} gap={gap_ms:.1}ms");
                 }
             }
             gtk::glib::ControlFlow::Continue
@@ -230,7 +254,8 @@ impl FrameBinder {
         self.ticking.set(false);
         self.ticking = Rc::new(Cell::new(false));
         self.source = None;
-        self.picture.set_paintable(None::<&gtk::gdk::Texture>);
+        *self.texture.borrow_mut() = None;
+        self.widget.queue_draw();
     }
 }
 

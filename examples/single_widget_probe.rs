@@ -6,7 +6,11 @@
 //! ```sh
 //! cargo run --release --example single_widget_probe --features escape-hatch -- /path/to/video.mkv
 //! PROBE_SIZE=1672x1996 cargo run --release --example single_widget_probe --features escape-hatch -- /path/to/video.mkv
+//! PROBE_FPS=60 cargo run --release --example single_widget_probe --features escape-hatch -- /path/to/video.mkv
 //! ```
+//!
+//! `PROBE_FPS` 取 `auto` / `30` / `60`，默认 `auto`（跟视频源）；`NSH_ERIKA_FRAME_HZ`
+//! 作为旧实验命令的别名也认。
 //!
 //! 窗口标题会显示当前视频路径；按 `Esc` 退出。
 
@@ -62,11 +66,7 @@ mod imp {
     impl ObjectImpl for ProbeWidget {}
 
     impl WidgetImpl for ProbeWidget {
-        fn measure(
-            &self,
-            _orientation: gtk::Orientation,
-            _for_size: i32,
-        ) -> (i32, i32, i32, i32) {
+        fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
             (0, 0, 0, 0)
         }
 
@@ -83,11 +83,7 @@ glib::wrapper! {
 }
 
 impl ProbeWidget {
-    fn new(
-        source: ViewSource,
-        player: ErikaPlayer,
-        layer: Option<ErikaDanmakuSession>,
-    ) -> Self {
+    fn new(source: ViewSource, player: ErikaPlayer, layer: Option<ErikaDanmakuSession>) -> Self {
         let widget: Self = glib::Object::builder().build();
         widget.set_hexpand(true);
         widget.set_vexpand(true);
@@ -154,7 +150,8 @@ impl ProbeWidget {
         // 每秒一行：和 demo 的 `tick/stalls/maxgap` 对齐，便于比较单 widget 与兄弟 Canvas。
         imp.frames.set(imp.frames.get() + 1);
         if let Some(last) = imp.last_frame.get() {
-            imp.max_gap.set(imp.max_gap.get().max(now.duration_since(last)));
+            imp.max_gap
+                .set(imp.max_gap.get().max(now.duration_since(last)));
         }
         imp.last_frame.set(Some(now));
         let report_due = imp
@@ -258,10 +255,9 @@ impl ProbeWidget {
         }
 
         // 可选：独立弹幕层（PROBE_LAYER），在同一个 widget 里画真实 layout 结果。
-        if let (Some(player), Some(layer)) = (
-            imp.player.borrow().clone(),
-            imp.layer.borrow().clone(),
-        ) && let Some(frame) = layer.frame_layout(player.position())
+        if let (Some(player), Some(layer)) =
+            (imp.player.borrow().clone(), imp.layer.borrow().clone())
+            && let Some(frame) = layer.frame_layout(player.position())
         {
             for item in &frame.items {
                 let layout = self.create_pango_layout(Some(item.text.as_ref()));
@@ -358,6 +354,13 @@ fn main() -> glib::ExitCode {
         .or_else(|| std::env::var("TEST_VIDEO").ok())
         .unwrap_or_else(|| "../../media/tiny.mp4".to_owned());
     let player = ErikaPlayer::new().expect("引擎起不来");
+    // 旧命令用 `NSH_ERIKA_FRAME_HZ=60`；现在引擎侧没有这个 env 了，探针在这里转成 API。
+    if let Ok(value) = std::env::var("PROBE_FPS").or_else(|_| std::env::var("NSH_ERIKA_FRAME_HZ")) {
+        match value.parse::<nsh_erika::FrameRate>() {
+            Ok(rate) => player.set_frame_rate(rate),
+            Err(error) => eprintln!("[single-widget] {error}"),
+        }
+    }
     let source = player.view().expect("没有 ViewSource");
     let (width, height) = window_size();
 
