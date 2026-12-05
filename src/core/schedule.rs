@@ -19,9 +19,8 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-const MAX_WAIT: Duration = Duration::from_millis(50); // 没媒体时的兜底
 const EARLY: Duration = Duration::from_millis(10); // 可以接受的提前量
-
+const AUDIO_MARGIN: Duration = Duration::from_millis(60); // 留多少余量
 // ──────────────────────────── 出帧节流：策略 ────────────────────────────
 //
 // 周期取多少由 [`FrameRate`] 决定（机制：相位累加、到点判断、改周期，都在下面的 `Tick`）：
@@ -69,7 +68,7 @@ pub(super) fn frame_interval(rate: FrameRate, source_interval: Option<Duration>)
 }
 pub(super) struct Schedule {
     pub(super) frame: Tick,
-    audio_at: Instant,
+    pub(super) audio: Tick,
     pub(super) progress: Tick, // 100ms
 }
 
@@ -82,29 +81,27 @@ impl Schedule {
         /// 进度通道的可用性不再取决于"erika 会不会发某个事件、多久发一条"。
         const PROGRESS_EVERY: Duration = Duration::from_millis(100);
         Self {
-            frame: Tick::new(Duration::from_millis(16)),
-            audio_at: Instant::now() + MAX_WAIT,
+            frame: Tick::new(FASTEST),
+            audio: Tick::new(AUDIO_MARGIN),
             progress: Tick::new(PROGRESS_EVERY),
         }
     }
-    pub(super) fn audio_idle(&mut self) {
-        self.audio_at = Instant::now() + MAX_WAIT; // 把 MAX_WAIT 提成 Schedule 的常量
+    pub(super) fn audio_refilled(&mut self) {
+        self.audio.restart();
     }
-    pub(super) fn audio_refilled(&mut self, queued: Duration) {
-        const MARGIN: Duration = Duration::from_millis(120); // 留多少余量
-        let now = Instant::now();
-        let at = now + queued.saturating_sub(MARGIN);
-        self.audio_at = at.clamp(now, now + MAX_WAIT);
-    }
-    pub(super) fn next_wait(&self) -> Duration {
-        let now = Instant::now();
-        let earliest = self.frame.next.min(self.audio_at).min(self.progress.next);
+    pub(super) fn next_wait(&self, playing: bool) -> Duration {
+        let earliest = self.frame.next.min(self.progress.next);
+        let earliest = if playing {
+            earliest.min(self.audio.next)
+        } else {
+            earliest
+        };
         earliest
-            .saturating_duration_since(now)
-            .clamp(Duration::from_millis(1), Duration::from_millis(50))
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1))
     }
     pub(super) fn audio_due(&self) -> bool {
-        Instant::now() + EARLY >= self.audio_at
+        self.audio.due_at(Instant::now() + EARLY)
     }
     pub(super) fn frame_due(&self) -> bool {
         self.frame.due()
@@ -178,7 +175,10 @@ impl Tick {
     pub(super) fn set_every(&mut self, every: Duration) {
         self.set_every_at(every, Instant::now());
     }
-
+    /// 从"现在"重新计时（不是按计划累加）。给事件驱动的节拍用。
+    pub(super) fn restart(&mut self) {
+        self.next = Instant::now() + self.every;
+    }
     fn due_at(&self, now: Instant) -> bool {
         now >= self.next
     }

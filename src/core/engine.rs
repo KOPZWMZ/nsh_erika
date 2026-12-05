@@ -53,9 +53,7 @@ pub(crate) struct ErikaEngine {
     player_events: Receiver<PlayerEvent>,
     /// 上一轮是否真的出了帧(只给 `NSH_ERIKA_TRACE` 探针看,不参与逻辑)
     last_rendered: bool,
-    /// 上一次真正发出去的进度快照。`update_progress` 和 `update_state` 一样是
-    /// `send_replace`(**无条件通知**),所以这里得自己判等,否则每条命令都白唤醒一次。
-    last_progress: ErikaProgress,
+
     /// `NSH_ERIKA_TRACE=1` 时每秒打一行"引擎醒了多少次"(诊断用)
     // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
     tick_probe: Option<crate::core::trace::RateProbe>,
@@ -95,9 +93,6 @@ impl ErikaEngine {
     pub(crate) fn new(frames: Arc<FrameSlot>, request: Arc<Request>) -> Self {
         let presenter = new_presenter().unwrap_or_else(|e| panic!("{e}"));
         let player_events = presenter.player().subscribe();
-        // 初值 = 打开前的空进度(位置 0、时长未知)。它和 `init_state_and_progress` 给
-        // watch 的那个一致,所以第一次 `publish` 不会白发一条。
-        let last_progress = ErikaProgress::default();
         Self {
             presenter,
             frames,
@@ -111,7 +106,6 @@ impl ErikaEngine {
             last_rendered: false,
             frame_rate: FrameRate::Auto,
             schedule: Schedule::new(),
-            last_progress,
             tick_probe: crate::core::trace::RateProbe::from_env("engine tick"),
             #[cfg(target_os = "windows")]
             surface_metrics: None,
@@ -222,10 +216,7 @@ impl ErikaEngine {
     /// 而这条路径会在**每条命令之后**跑一遍(音量、静音、弹幕样式都不动进度)。
     fn publish_progress(&mut self, ctx: &ActorContext<Self>) {
         let progress = self.progress_snapshot();
-        if progress != self.last_progress {
-            self.last_progress = progress.clone();
-            ctx.update_progress(progress);
-        }
+        ctx.update_progress(progress);
     }
     /// 状态面:把状态发布到 actor 的 `watch`(不判等 —— `current_status()` 只是几个小 clone,
     /// 比较一遍反而更贵;代价是订阅者可能被"值没变"叫醒)。
@@ -264,7 +255,10 @@ impl ErikaEngine {
                 }
                 // 自然播完（不是 stop）：上游在 `StateChanged(Stopped)` 之后紧跟一条，
                 // 原样转发 —— 这是事件通道里唯一"必须被看见一次"的生命周期事实。
-                Ok(PlayerEvent::Ended) => ctx.send_event(ErikaEvent::Ended),
+                Ok(PlayerEvent::Ended) => {
+                    ctx.send_event(ErikaEvent::Ended);
+                    self.publish_progress(&ctx)
+                }
                 Ok(PlayerEvent::BufferingChanged(buffering)) => {
                     ctx.send_event(ErikaEvent::Buffering(buffering))
                 }
@@ -298,11 +292,12 @@ impl ActorCore for ErikaEngine {
 impl ThreadActor for ErikaEngine {
     fn run(mut self, mut ctx: ActorContext<Self>) {
         loop {
-            let next_wait = self.schedule.next_wait();
+            let playing = self.presenter.is_playing() && self.presenter.player().has_open_media();
+            let next_wait = self.schedule.next_wait(playing);
             // 命令 = 要不要出帧由它说;空闲超时也走一遍(没人要帧就什么都不做)
             match ctx.recv_cmd_timeout(next_wait) {
                 Ok(cmd) => self.on_cmd(cmd, &ctx),
-                Err(CmdWait::Timeout) => true,
+                Err(CmdWait::Timeout) => false,
                 Err(CmdWait::Closed) => break, // stop() 或所有句柄都没了
                 _ => break,                    // CmdWait 是 non_exhaustive，留个兜底
             };
@@ -318,31 +313,12 @@ impl ThreadActor for ErikaEngine {
                 self.schedule.frame.set_every(interval);
             }
 
-            let playing = self.presenter.is_playing() && self.presenter.player().has_open_media();
-            if playing {
-                let queued = self
-                    .presenter
-                    .runtime_snapshot()
-                    .audio_output_queued_duration
-                    .unwrap_or_default();
-                self.schedule.audio_refilled(queued);
-            } else {
-                self.schedule.audio_idle(); // now + MAX_WAIT，别让音频参与 1ms 的决策
-            }
             // 1) 音频（硬 deadline）
-            if self.schedule.audio_due() {
+            if playing && self.schedule.audio_due() {
                 self.pump_audio(); // 现有 keepalive 的实体，去掉它自己的闸
-                if playing {
-                    let queued = self
-                        .presenter
-                        .runtime_snapshot()
-                        .audio_output_queued_duration
-                        .unwrap_or_default();
-                    self.schedule.audio_refilled(queued);
-                } else {
-                    self.schedule.audio_idle(); // now + MAX_WAIT，别让音频参与 1ms 的决策
-                }
+                self.schedule.audio_refilled();
             }
+
             // 2) 出帧（软 deadline，且必须有人要）
             if self.schedule.frame_due() {
                 if let Some(reason) = self.pump_frame() {
@@ -353,7 +329,9 @@ impl ThreadActor for ErikaEngine {
             // 3) 进度（可合并）
             if self.schedule.progress_due() {
                 self.schedule.progress_advance();
-                self.publish_progress(&ctx);
+                if playing {
+                    self.publish_progress(&ctx);
+                }
             }
             // 诊断（`NSH_ERIKA_TRACE=1`，实现在 `trace.rs`）
             if let Some(probe) = self.tick_probe.as_mut() {

@@ -142,6 +142,7 @@ impl ErikaEngine {
                 self.update_source_frame_interval();
                 self.frames.publish(Arc::new(FrameImage::Dmabuf(frame)));
                 self.last_rendered = true;
+                self.schedule.audio_refilled();
                 None
             }
             Ok(None) => None, // 暂停/无新帧：保留上一张
@@ -163,6 +164,7 @@ impl ErikaEngine {
                 Ok(_) => {
                     self.pump_failed = false;
                     self.publish_win_frame();
+                    self.schedule.audio_refilled();
                     None
                 }
                 // 单帧失败不算"本机没有出帧路径"（可能是瞬时错误），记一次边沿日志。
