@@ -8,7 +8,7 @@
 //! | `playback.rs` | `open` / `stop` / `play` / `pause` / `seek` |
 //! | `settings.rs` | 音量 / 倍速 / 音轨 / 字幕轨 |
 //! | `danmaku.rs` | 弹幕开关 / 加轨 / 样式读改写 / 清空 |
-//! | `render.rs` | 出帧握手(`Wake`)+ 出帧 / 没人要帧时的保活泵 |
+//! | `render.rs` | 出帧握手(`Wake`)+ 出帧 / 没人要帧时的音频泵 |
 //!
 //! 同一个 `impl ErikaEngine` 拆在多个文件里(Rust 允许,只要模块路径一致):
 //! **字段只有这一处声明**,子模块是 `engine` 的后代,按模块可见性可以直接读写。
@@ -294,7 +294,8 @@ impl ThreadActor for ErikaEngine {
         loop {
             let playing = self.presenter.is_playing() && self.presenter.player().has_open_media();
             let next_wait = self.schedule.next_wait(playing);
-            // 命令 = 要不要出帧由它说;空闲超时也走一遍(没人要帧就什么都不做)
+            // 睡到"下一个 deadline"或者"来命令"为止。命令只负责处理，不直接决定出帧 ——
+            // 出帧由下面的 `frame_due` 判断（宿主每 16ms 敲门，渲不渲由节流说了算）。
             match ctx.recv_cmd_timeout(next_wait) {
                 Ok(cmd) => self.on_cmd(cmd, &ctx),
                 Err(CmdWait::Timeout) => false,
@@ -315,7 +316,7 @@ impl ThreadActor for ErikaEngine {
 
             // 1) 音频（硬 deadline）
             if playing && self.schedule.audio_due() {
-                self.pump_audio(); // 现有 keepalive 的实体，去掉它自己的闸
+                self.pump_audio(); // 只泵音频 / 时钟，不取帧
                 self.schedule.audio_refilled();
             }
 

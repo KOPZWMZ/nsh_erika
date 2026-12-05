@@ -109,7 +109,7 @@ pub(crate) enum SettingsCmd {
     Volume(f64),
     /// 静音:只把**输出**压到 0,**不改变**记住的音量值(取消静音即恢复)。
     Muted(bool),
-    /// 输出帧率目标(`Auto` 跟源 / 30 / 60)。只动引擎的 `frame_tick`,不动解码侧。
+    /// 输出帧率目标(`Auto` 跟源 / 30 / 60)。只动引擎的 `Schedule::frame`,不动解码侧。
     FrameRate(FrameRate),
     /// 选音轨(`None` = 关掉音频):presenter 会先 quiesce 再 flush 音频环。
     AudioTrack(Option<i64>),
@@ -172,7 +172,7 @@ pub(crate) enum SubtitleCmd {
 /// 渲染握手。只有 `Wake` 一条。
 ///
 /// 宿主(GTK 控件)不提供别的信号 —— 它不持有 GPU 设备，也没有"窗口可见性"事件可转。
-/// 没人要帧时引擎自己按 `pump_every()` 的节奏保活泵音频（见 `engine/render.rs`），所以没有
+/// 没人要帧时引擎按 60ms 的音频节拍自己泵（见 `engine/render.rs`），所以没有
 /// "遮挡 / 不可见 / 暂停出帧"之类的命令，也不需要。出帧只有"各平台那一条路"，
 /// 也没有"换设备 / 换后端"之类的命令。
 pub(crate) enum RenderCmd {

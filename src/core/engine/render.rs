@@ -2,16 +2,14 @@
 //!
 //! `Wake` 是**唯一**的命令 —— 它也就是 `on_cmd` 的返回值那一半(`true` = 出帧)。
 //!
-//! 没人要画面时**不出帧,但仍然要泵**:`export_frame_dmabuf` / `render_tick` 本身就是
+//! 没人要画面时**不出帧,但音频仍要泵**:`export_frame_dmabuf` / `render_tick` 本身就是
 //! 音频泵,控件停止要帧(= 窗口最小化 / 被盖住 / GSK 把 tick 限频到 1–2Hz)之后如果完全
-//! 不泵,音频环就会饿 —— 听感是"隔一会儿卡一下"。所以这条路径分两档:
+//! 不泵,音频环就会饿 —— 听感是"隔一会儿卡一下"。所以音频有两个触发点:
 //!
-//! | 控件要帧 | 做什么 |
-//! |---|---|
-//! | 是 | [`export_frame_dmabuf`](erika::presenter::PresenterRuntime::export_frame_dmabuf)= 泵 + 出帧 |
-//! | 否 | 每 [`KEEPALIVE_EVERY`](super::KEEPALIVE_EVERY) 调一次 `render_tick` = 只泵,不发帧 |
+//! - **渲染成功**:音频节拍从这一刻重排(`Schedule::audio_refilled`);
+//! - **连续 60ms 没有渲染**:音频节拍到点,调一次 `render_tick` 只泵不发帧。
 //!
-//! ⚠️ 保活泵**不能**换成上游的 `PresenterRuntime::audio_only_tick()`:它会
+//! ⚠️ 音频泵**不能**换成上游的 `PresenterRuntime::audio_only_tick()`:它会
 //! `set_video_decode_suspended(true)`,而恢复时 `set_video_decode_suspended(false)` 是
 //! **一次真 seek**(退关键帧 + preroll + flush 音频环,实测 200–300ms、丢几十帧)。
 //! 窗口可见性抖动时它和"要不要出帧"互相触发,就是连续爆音(见 dev_doc §7)。
@@ -24,10 +22,10 @@
 //!   快照 → `publish_win_frame` 把快照引用交给帧槽（见 dev_doc §5.7.1）。
 //!
 //! 失败时把文案写进状态（`ErikaStatus::error`）并**之后不再尝试**；上一张继续显示，
-//! 音频改由保活泵喂。**要不要换别的播放实现由调用者决定** —— 这个库只负责上报。
+//! 音频改由音频泵喂。**要不要换别的播放实现由调用者决定** —— 这个库只负责上报。
 //!
-//! 「要不要出帧 / 保活泵」这套策略是跨平台的，分平台的只有两件事：「怎么导出这一帧」，
-//! 以及 Windows 上「没有宿主 tick 时谁来泵」（`FRAME_EVERY`，那条泵同时就是画面节奏）。
+//! 「要不要出帧 / 音频泵」这套策略是跨平台的，分平台的只有两件事：「怎么导出这一帧」，
+//! 以及「没有宿主 tick 时谁来要帧」（Windows 是 `native_view` 自己的 16ms 心跳）。
 
 use std::sync::atomic::Ordering;
 
@@ -47,8 +45,8 @@ impl ErikaEngine {
     /// 出帧面：控件要帧就导出,不要就立刻返回。
     ///
     /// `want_frame` 是"这一轮之前有人要过帧"的旗标(`swap(false)` = 读并复位),所以一次
-    /// 请求只会兑现一次出帧。`IDLE` 超时也会走到这里,那时旗标是 `false`,直接返回 ——
-    /// **保活泵不在这里**,它由 `run` 循环每轮独立调用(`keepalive_pump`)。
+    /// 请求只会兑现一次出帧。超时醒来时旗标是 `false`,直接返回 ——
+    /// **音频泵不在这里**,它由 `run` 循环按音频节拍独立调用(`pump_audio`)。
     ///
     /// 返回 `Some(文案)` = 这一帧发现**本机出不了帧**，由 `run` 写进状态让应用看到。
     /// 估计**源的出帧间隔**，写进帧槽给控件用（控件按它拉帧）。
@@ -104,7 +102,7 @@ impl ErikaEngine {
         if !self.request.want_frame.swap(false, Ordering::AcqRel) {
             return None;
         }
-        // 已知本机出不了帧：别再调导出（它只会再失败一次）。音频由 `keepalive_pump` 管。
+        // 已知本机出不了帧：别再调导出（它只会再失败一次）。音频由 60ms 音频节拍管。
         if self.video_unavailable {
             return None;
         }
@@ -251,9 +249,11 @@ impl ErikaEngine {
         self.last_rendered = true;
     }
 
-    /// 保活泵：**只**喂音频 / 推进时钟 / 推进解码,不取帧、不建纹理。
+    /// 音频泵：**只**喂音频 / 推进时钟 / 推进解码,不取帧、不建纹理。
     ///
     /// 只在播放中做 —— 暂停时 `render_tick` 泵不出任何音频,白花合成的时间。
+    /// 正常出帧时这一步由渲染顺带完成;这条只在**连续 60ms 没有渲染**时兜底
+    /// （窗口隐藏 / 被限频 / 没有视频轨）。
     pub(super) fn pump_audio(&mut self) {
         let time = self.presenter.media_time().as_secs_f64();
         match self.presenter.render_tick(time) {
@@ -268,7 +268,7 @@ impl ErikaEngine {
             Err(e) => {
                 if !self.pump_failed {
                     self.pump_failed = true;
-                    log::warn!("nsh-erika: keepalive pump: {e}");
+                    log::warn!("nsh-erika: audio pump: {e}");
                 }
             }
         }
