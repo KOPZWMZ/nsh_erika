@@ -29,7 +29,7 @@
 //! 「要不要出帧 / 保活泵」这套策略是跨平台的，分平台的只有两件事：「怎么导出这一帧」，
 //! 以及 Windows 上「没有宿主 tick 时谁来泵」（`FRAME_EVERY`，那条泵同时就是画面节奏）。
 
-use std::{sync::atomic::Ordering, time::Instant};
+use std::sync::atomic::Ordering;
 
 use actor_lite::ActorContext;
 
@@ -142,8 +142,6 @@ impl ErikaEngine {
                 self.update_source_frame_interval();
                 self.frames.publish(Arc::new(FrameImage::Dmabuf(frame)));
                 self.last_rendered = true;
-                //重置音频泵的计时
-                self.keepalive.mark();
                 None
             }
             Ok(None) => None, // 暂停/无新帧：保留上一张
@@ -163,15 +161,14 @@ impl ErikaEngine {
             let time = self.presenter.media_time().as_secs_f64();
             match self.presenter.render_tick(time) {
                 Ok(_) => {
-                    self.keepalive_failed = false;
-                    self.keepalive.mark();
+                    self.pump_failed = false;
                     self.publish_win_frame();
                     None
                 }
                 // 单帧失败不算"本机没有出帧路径"（可能是瞬时错误），记一次边沿日志。
                 Err(e) => {
-                    if !self.keepalive_failed {
-                        self.keepalive_failed = true;
+                    if !self.pump_failed {
+                        self.pump_failed = true;
                         log::warn!("erika.video: render_tick 失败: {e}");
                     }
                     None
@@ -255,20 +252,20 @@ impl ErikaEngine {
     /// 保活泵：**只**喂音频 / 推进时钟 / 推进解码,不取帧、不建纹理。
     ///
     /// 只在播放中做 —— 暂停时 `render_tick` 泵不出任何音频,白花合成的时间。
-    pub(super) fn pump_audio_task(&mut self) {
+    pub(super) fn pump_audio(&mut self) {
         let time = self.presenter.media_time().as_secs_f64();
         match self.presenter.render_tick(time) {
             // 边沿标记：失败记一次，成功后复位，下次再坏才会再报。
             Ok(_) => {
-                self.keepalive_failed = false;
+                self.pump_failed = false;
                 // Windows：这条泵也会产出新画面（没有人 tick 要帧的时代替了控件那条），
                 // 所以发布 + 叫醒宿主要在这里做，否则画面又只能等下一次交互才动。
                 #[cfg(target_os = "windows")]
                 self.publish_win_frame();
             }
             Err(e) => {
-                if !self.keepalive_failed {
-                    self.keepalive_failed = true;
+                if !self.pump_failed {
+                    self.pump_failed = true;
                     log::warn!("nsh-erika: keepalive pump: {e}");
                 }
             }

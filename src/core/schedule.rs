@@ -21,6 +21,52 @@ use std::time::{Duration, Instant};
 
 const MAX_WAIT: Duration = Duration::from_millis(50); // 没媒体时的兜底
 const EARLY: Duration = Duration::from_millis(10); // 可以接受的提前量
+
+// ──────────────────────────── 出帧节流：策略 ────────────────────────────
+//
+// 周期取多少由 [`FrameRate`] 决定（机制：相位累加、到点判断、改周期，都在下面的 `Tick`）：
+//
+// - `Auto`：按源节奏 —— 宿主是 60Hz，内容是 24fps 的。若每个 tick 都渲：
+//   - 同样的画面被重新渲染 + 重新拷贝 60 次/秒，GPU 白烧 2.5 倍（实测 80~90% vs 48%）；
+//   - 60 次发布里只有 24 次真内容，采样相位一直漂，3:2 节奏被打乱成 2/3/2/4，
+//     眼睛看到的就是"一跳一跳"（2026-12-02 的定位过程见 dev_doc/frame-pacing.md）。
+//   所以周期 = 源间隔 × 0.95（略微超前，保证新帧到的时候已经问过它），夹在 FASTEST..SLOWEST；
+// - `Fps30` / `Fps60`：调用方显式选择固定节奏，覆盖上面的默认。合成模式下弹幕跟这个
+//   节奏走，所以"要 60 弹幕"就是选 `Fps60`。
+
+/// 出帧周期的下限（= 60Hz）。再快没有意义：宿主最密也就一个刷新周期一次。
+const FASTEST: Duration = Duration::from_nanos(16_666_667);
+/// 出帧周期的上限。慢于 20fps 就没道理了（没有任何内容源比这更慢还值得播）。
+const SLOWEST: Duration = Duration::from_millis(50);
+/// 相对源节奏的提前量：略微超前，保证新帧到的时候我们已经问过它。
+const LEAD: f64 = 0.95;
+
+/// 由源的出帧间隔算出"引擎该多久渲一帧"（`FrameRate::Auto`）。
+fn interval_for_source(source_interval: Option<Duration>) -> Duration {
+    match source_interval {
+        Some(interval) => interval.mul_f64(LEAD).clamp(FASTEST, SLOWEST),
+        // 还没测出来（刚开播）：按最快来，等估计出来再收。
+        None => FASTEST,
+    }
+}
+
+/// 固定 30fps 的周期（60Hz 宿主上正好两拍）。
+const THIRTY_FPS: Duration = Duration::from_nanos(33_333_333);
+
+/// 按**设置**算"引擎多久渲一帧"。
+///
+/// - `Auto`：跟源的出帧节奏（`interval_for_source`）；
+/// - `Fps30` / `Fps45` / `Fps60`：固定目标，不再看源。
+///
+/// 固定值是**目标/上限**：源没有新帧时 `export_frame_dmabuf` 仍可能返回 `None`，
+/// 宿主刷新率低于目标时也会被 host tick 限制。
+pub(super) fn frame_interval(rate: FrameRate, source_interval: Option<Duration>) -> Duration {
+    match rate {
+        FrameRate::Auto => interval_for_source(source_interval),
+        FrameRate::Fps30 => THIRTY_FPS,
+        FrameRate::Fps60 => FASTEST,
+    }
+}
 pub(super) struct Schedule {
     pub(super) frame: Tick,
     audio_at: Instant,
@@ -304,5 +350,49 @@ mod tests {
         tick.set_every_at(Duration::from_millis(39), start);
         assert!(!tick.due_at(start + Duration::from_millis(16)));
         assert!(tick.due_at(start + Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn the_interval_is_clamped_to_sane_bounds() {
+        // 120fps 的源也不要密于一个刷新周期
+        assert_eq!(interval_for_source(Some(Duration::from_millis(8))), FASTEST);
+        // 太慢的源（5fps 的幻灯片）也不慢于 20fps
+        assert_eq!(
+            interval_for_source(Some(Duration::from_millis(200))),
+            SLOWEST
+        );
+        // 还不知道源节奏时按最快
+        assert_eq!(interval_for_source(None), FASTEST);
+    }
+
+    #[test]
+    fn a_24fps_source_gets_its_interval_with_a_lead() {
+        // 41.67ms × 0.95 ≈ 39.6ms
+        let interval = interval_for_source(Some(Duration::from_nanos(41_666_667)));
+        assert!(
+            (39..=40).contains(&interval.as_millis()),
+            "24fps 的节流周期是 {}ms",
+            interval.as_millis()
+        );
+    }
+
+    #[test]
+    fn fixed_rates_ignore_the_source_interval() {
+        let source = Some(Duration::from_nanos(41_666_667));
+        assert_eq!(frame_interval(FrameRate::Fps30, source), THIRTY_FPS);
+        assert_eq!(frame_interval(FrameRate::Fps60, source), FASTEST);
+        // 没有源估计时也是固定值，不会退回 IDLE。
+        assert_eq!(frame_interval(FrameRate::Fps30, None), THIRTY_FPS);
+        assert_eq!(frame_interval(FrameRate::Fps60, None), FASTEST);
+    }
+
+    #[test]
+    fn auto_follows_the_source_and_falls_back_to_fastest() {
+        let source = Some(Duration::from_nanos(41_666_667));
+        assert_eq!(
+            frame_interval(FrameRate::Auto, source),
+            interval_for_source(source)
+        );
+        assert_eq!(frame_interval(FrameRate::Auto, None), FASTEST);
     }
 }
