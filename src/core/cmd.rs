@@ -34,8 +34,8 @@ use std::time::Duration;
 
 use erika::MediaRequest;
 
-use crate::core::frame_rate::FrameRate;
 use crate::core::player::{SubtitlePlacement, SubtitleTextStyle};
+use crate::core::schedule::FrameRate;
 use erika::danmaku::DanmakuLayoutConfig;
 #[cfg(feature = "escape-hatch")]
 use erika::presenter::PresenterRuntime;

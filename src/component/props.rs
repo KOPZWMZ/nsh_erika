@@ -5,7 +5,7 @@ use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 use super::command::{CommandRequest, dispatch};
 use super::media::MediaSource;
 use crate::ErikaPlayer;
-use crate::core::frame_rate::FrameRate;
+use crate::core::schedule::FrameRate;
 
 /// `FrameRate` 要能作为 native component 的 prop 跨到 JS/TSX：
 /// TS 侧是 `"auto" | 30 | 60`，字符串和数字都接受。

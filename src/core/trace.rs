@@ -109,7 +109,7 @@ impl TimingsProbe {
             return;
         }
         let snapshot = presenter.runtime_snapshot();
-        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+
         let decoded = snapshot.stats.decoded_video_frames;
         let drops = snapshot.stats.video_frame_backpressure_drops;
         let (delta_decoded, delta_drops) = (
@@ -118,30 +118,7 @@ impl TimingsProbe {
         );
         self.last_decoded = decoded;
         self.last_drops = drops;
-        // ⚠️ `import` / `桥` / `包` / `scene` 这四个字段**只在本地 liberika 副本里**
-        // （`Cargo.toml` 的 erika 走 `path = "../项目/liberika/..."`），上游 tag v0.3.8 没有。
-        // 换回 tag 时这里会编译不过 —— 那时候把这几个参数和前面的注释一起删掉。
-        //   import = `PresenterRuntimeSnapshot::last_video_upload_duration`
-        //   桥/包  = `RendererRuntimeStats::last_import_bridge_duration` / `last_import_wrap_duration`
-        //   scene  = `PresenterRuntimeSnapshot::last_video_scene_duration`
-        log::info!(
-            "erika.video: 耗时 pump={:.2} sub={:.2} video={:.2} import={:.2}（桥={:.2} 包={:.2}） scene={:.2} audio={:.2} danmaku={:.2} render={:.2} gpu={:.2} total={:.2} (ms)",
-            ms(snapshot.last_pump_duration),
-            ms(snapshot.last_subtitle_pump_duration),
-            ms(snapshot.last_video_pump_duration),
-            // 视频 pump 里"导入一帧"占多少：和 video 差得远 ⇒ 卡在别处
-            ms(snapshot.last_video_upload_duration),
-            // 导入再拆两半：C 桥（VA→Vulkan 映射 + 栅栏等待） / wgpu 纹理包装
-            ms(snapshot.renderer.last_import_bridge_duration),
-            ms(snapshot.renderer.last_import_wrap_duration),
-            // HDR 场景亮度测量（硬件帧通常是 0；非 0 说明在读像素）
-            ms(snapshot.last_video_scene_duration),
-            ms(snapshot.last_audio_pump_duration),
-            ms(snapshot.last_danmaku_plan_duration),
-            ms(snapshot.last_render_duration),
-            ms(snapshot.renderer.last_gpu_duration),
-            ms(snapshot.last_tick_duration),
-        );
+
         // 解码跟没跟上：`≈N/s` 对比源帧率（24fps 源就该是 24/s）；
         // `背压丢帧` 一旦不为 0，就说明队列满了在丢 —— 那是解码真落后
         let elapsed = self.window_start.elapsed().as_secs_f64().max(0.001);

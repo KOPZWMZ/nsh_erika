@@ -29,7 +29,7 @@
 //! 「要不要出帧 / 保活泵」这套策略是跨平台的，分平台的只有两件事：「怎么导出这一帧」，
 //! 以及 Windows 上「没有宿主 tick 时谁来泵」（`FRAME_EVERY`，那条泵同时就是画面节奏）。
 
-use std::sync::atomic::Ordering;
+use std::{sync::atomic::Ordering, time::Instant};
 
 use actor_lite::ActorContext;
 
@@ -100,14 +100,6 @@ impl ErikaEngine {
 
     pub(super) fn pump_frame(&mut self) -> Option<String> {
         self.last_rendered = false;
-        // **出帧节流**：没到点就先不渲，而且**不消费这次请求** ——
-        // 顺序必须是 `due → swap → 渲 → mark`；反过来会"吃掉请求却没渲"，等价于丢一帧。
-        //
-        // 周期由主循环按**源的出帧节奏**维护（24fps 的片子 ≈39.6ms 一次），
-        // 所以宿主可以每个 tick 都来要，渲不渲由这里说了算。
-        if !self.frame_tick.due() {
-            return None;
-        }
         // 取一次请求快照：swap(false) = 读并复位，否则引擎会一直以为"被需要"
         if !self.request.want_frame.swap(false, Ordering::AcqRel) {
             return None;
@@ -135,9 +127,6 @@ impl ErikaEngine {
             // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
             crate::core::timings::record_export(micros);
         }
-        // 这一拍到此为止：不管渲出没有（暂停 / 还没新帧），都按周期推进，
-        // 否则调用方每个 tick 都来要时，这里会每轮试一次。
-        self.frame_tick.mark();
         // 诊断：各阶段耗时，实现在 `trace.rs`（`NSH_ERIKA_TRACE=1` 才动）。
         // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
         if let Some(probe) = self.timings_probe.as_mut() {
@@ -266,17 +255,7 @@ impl ErikaEngine {
     /// 保活泵：**只**喂音频 / 推进时钟 / 推进解码,不取帧、不建纹理。
     ///
     /// 只在播放中做 —— 暂停时 `render_tick` 泵不出任何音频,白花合成的时间。
-    pub(super) fn keepalive_pump(&mut self) {
-        if !self.keepalive.due() {
-            return;
-        } // 纯算术
-        if !self.presenter.player().has_open_media() {
-            return;
-        } // 到期才加锁
-        if !self.presenter.is_playing() {
-            return;
-        }
-        self.keepalive.mark();
+    pub(super) fn pump_audio_task(&mut self) {
         let time = self.presenter.media_time().as_secs_f64();
         match self.presenter.render_tick(time) {
             // 边沿标记：失败记一次，成功后复位，下次再坏才会再报。

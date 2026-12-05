@@ -76,7 +76,7 @@
 use crate::core::cmd::{ErikaCmd, PlaybackCmd, SettingsCmd, SubtitleCmd};
 
 use crate::core::engine::ErikaEngine;
-use crate::core::frame_rate::FrameRate;
+use crate::core::schedule::FrameRate;
 use crate::core::session::{ErikaSession, RESIDENT_SESSION};
 
 #[cfg(feature = "escape-hatch")]

@@ -1,0 +1,308 @@
+//! 输出帧率设置。
+//!
+//! 引擎按这个节奏决定"多久渲一帧"（`frame_tick`）。它和**源帧率**是两件事：
+//! 24fps 的片子也可以按 30/60 输出（重复合成），60fps 的源也可以降到 30。
+//!
+//! 四个值覆盖常见用法：
+//!
+//! - [`FrameRate::Auto`]：跟源 —— 按解码器的实际出帧节奏估计，24fps 就 24；
+//! - [`FrameRate::Fps30`] / [`FrameRate::Fps45`] / [`FrameRate::Fps60`]：固定目标节奏。
+//!
+//! ⚠️ 60Hz 屏上 **45fps 天生不匀**（60 : 45 = 4 : 3，每 4 拍出 3 帧 = 1/1/2 拍交替）。
+//! 它不是"更平滑的 30"——要绝对匀的节奏，60Hz 屏只能选 60、30、20（整除）或 `Auto`。
+//!
+//! ⚠️ **合成模式下弹幕帧率 = 输出帧率**：要 60 弹幕就选 `Fps60`；`Auto` 会让弹幕
+//! 跟视频源（24fps 的片子就是 24）。这是刻意的取舍，不是 bug —— 真正"视频 24 + 弹幕 60"
+//! 需要独立弹幕层（M2），不是这个设置能表达的。
+
+use std::fmt;
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+const MAX_WAIT: Duration = Duration::from_millis(50); // 没媒体时的兜底
+const EARLY: Duration = Duration::from_millis(10); // 可以接受的提前量
+pub(super) struct Schedule {
+    pub(super) frame: Tick,
+    audio_at: Instant,
+    pub(super) progress: Tick, // 100ms
+}
+
+impl Schedule {
+    pub(super) fn new() -> Self {
+        /// 进度通道的节拍：**由引擎循环自己按墙钟数**，不依赖上游事件。
+        ///
+        /// 循环本来就每隔 [`IDLE`]（16ms）醒一次，所以这个 100ms 只是
+        /// 一次 `elapsed()` 判断，不额外唤醒任何东西。和上游的 `PositionChanged` 解耦的好处是：
+        /// 进度通道的可用性不再取决于"erika 会不会发某个事件、多久发一条"。
+        const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+        Self {
+            frame: Tick::new(Duration::from_millis(16)),
+            audio_at: Instant::now() + MAX_WAIT,
+            progress: Tick::new(PROGRESS_EVERY),
+        }
+    }
+    pub(super) fn audio_idle(&mut self) {
+        self.audio_at = Instant::now() + MAX_WAIT; // 把 MAX_WAIT 提成 Schedule 的常量
+    }
+    pub(super) fn audio_refilled(&mut self, queued: Duration) {
+        const MARGIN: Duration = Duration::from_millis(120); // 留多少余量
+        let now = Instant::now();
+        let at = now + queued.saturating_sub(MARGIN);
+        self.audio_at = at.clamp(now, now + MAX_WAIT);
+    }
+    pub(super) fn next_wait(&self) -> Duration {
+        let now = Instant::now();
+        let earliest = self.frame.next.min(self.audio_at).min(self.progress.next);
+        earliest
+            .saturating_duration_since(now)
+            .clamp(Duration::from_millis(1), Duration::from_millis(50))
+    }
+    pub(super) fn audio_due(&self) -> bool {
+        Instant::now() + EARLY >= self.audio_at
+    }
+    pub(super) fn frame_due(&self) -> bool {
+        self.frame.due()
+    }
+    pub(super) fn frame_advance(&mut self) {
+        self.frame.mark()
+    }
+    pub(super) fn progress_due(&self) -> bool {
+        self.progress.due_at(Instant::now() + EARLY)
+    }
+    pub(super) fn progress_advance(&mut self) {
+        self.progress.mark()
+    }
+}
+/// 一个**节拍**：按固定周期回答"到点没有"，周期可以中途改。
+///
+/// 它**不调度、不唤醒** —— 驱动者是引擎循环(`run`)，循环本来就每隔
+/// [`IDLE`] 醒一次（16ms），到点判断只是一次比较。所以：
+///
+/// - 最小粒度 = [`IDLE`]（16ms）；
+/// - 每个不同频率各持**一个** `Tick`（`keepalive` / `progress` / `frame`），
+///   共享同一次循环唤醒，互不影响。
+///
+/// ## 为什么是"计划时间累加"而不是"距上次干活多久"
+///
+/// 早先的实现存的是 `last`，`due()` 判 `last.elapsed() >= every`、`mark()` 把 `last`
+/// 重置到现实时刻。那样每隔一次就被循环网格**向上取整**：要 39.6ms 的周期，落在
+/// 16.7ms 的网格上永远变成 50ms —— 24fps 被压成 20fps，画面上是"每帧固定停 3 个 vsync"
+/// 的规律跳变（2026-12-02 实测踩过一次）。
+///
+/// 现在存的是**下一次该到点的时刻**（相位），`mark()` 在计划时间上累加一个周期。
+/// 这样 24fps ⇒ 50/33/50/33 交替，正好是 60Hz 上的 3:2。
+///
+/// 落后超过一个周期（机器卡了一下、窗口被遮挡）只补一次并重新对齐，不会爆发式补跑。
+///
+/// `due` + `mark` 仍然是两步：有的节拍必须在**真干完活之后**才 mark ——
+/// `keepalive_pump` 在没媒体 / 没在播时会提前返回，那一次机会不能被吃掉。
+#[derive(Clone, Copy)]
+pub(super) struct Tick {
+    every: Duration,
+    /// 下一次该到点的时刻（相位）。累加，不从现实时刻重算。
+    next: Instant,
+}
+
+impl Tick {
+    pub(super) fn new(every: Duration) -> Self {
+        Self {
+            every,
+            next: Instant::now(),
+        }
+    }
+
+    pub(super) fn every(&self) -> Duration {
+        self.every
+    }
+
+    /// 到点没有。纯算术，**不重置**。
+    pub(super) fn due(&self) -> bool {
+        self.due_at(Instant::now())
+    }
+
+    /// 记一拍：在**计划时间上**推一个周期。
+    pub(super) fn mark(&mut self) {
+        self.mark_at(Instant::now());
+    }
+
+    /// 改周期。**保留相位**：已经排好的那一次不动，只是之后每次推的间隔变了。
+    ///
+    /// 如果相位已经落在过去（比如刚从 16.7ms 收到 39.6ms，而下一次本来就在 5ms 后），
+    /// 就顺延到"现在 + 新周期"，避免改周期瞬间挤出一串到点。
+    pub(super) fn set_every(&mut self, every: Duration) {
+        self.set_every_at(every, Instant::now());
+    }
+
+    fn due_at(&self, now: Instant) -> bool {
+        now >= self.next
+    }
+
+    fn mark_at(&mut self, now: Instant) {
+        let mut next = self.next + self.every;
+        if next <= now {
+            // 落后太多：只补一次，然后重新对齐。
+            next = now + self.every;
+        }
+        self.next = next;
+    }
+
+    fn set_every_at(&mut self, every: Duration, now: Instant) {
+        self.every = every;
+        if self.next <= now {
+            self.next = now + every;
+        }
+    }
+}
+
+/// 输出帧率目标。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FrameRate {
+    /// 跟视频源：按解码器的实际出帧节奏（24fps 的片子就 24）。
+    ///
+    /// 还没测出来时先按 60Hz（`FASTEST`）跑，估计出来再收紧。
+    #[default]
+    Auto,
+    /// 固定 30Hz。60Hz 宿主上正好每两拍一帧。
+    Fps30,
+    /// 固定 60Hz。宿主刷新率低于 60 时，实际会被 host tick 限制在刷新率。
+    Fps60,
+}
+
+impl FrameRate {
+    /// 固定帧率对应的赫兹数；`Auto` 返回 `None`。
+    pub fn as_hz(self) -> Option<u32> {
+        match self {
+            Self::Auto => None,
+            Self::Fps30 => Some(30),
+            Self::Fps60 => Some(60),
+        }
+    }
+}
+
+impl fmt::Display for FrameRate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Fps30 => f.write_str("30"),
+            Self::Fps60 => f.write_str("60"),
+        }
+    }
+}
+
+impl FromStr for FrameRate {
+    type Err = String;
+
+    /// 接受 `auto` / `source` / `video`、`30` / `30fps`、`45` / `45fps`、`60` / `60fps`
+    /// （大小写不敏感）。
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let value = value.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "auto" | "source" | "video" => Ok(Self::Auto),
+            "30" | "30fps" => Ok(Self::Fps30),
+            "60" | "60fps" => Ok(Self::Fps60),
+            other => Err(format!(
+                "无效的输出帧率 `{other}`（可选 auto / 30 / 45 / 60）"
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsing_and_display_round_trip() {
+        for (text, rate) in [
+            ("auto", FrameRate::Auto),
+            ("AUTO", FrameRate::Auto),
+            ("source", FrameRate::Auto),
+            ("30", FrameRate::Fps30),
+            ("30fps", FrameRate::Fps30),
+            ("60", FrameRate::Fps60),
+            ("60fps", FrameRate::Fps60),
+        ] {
+            assert_eq!(text.parse::<FrameRate>().unwrap(), rate);
+        }
+        assert_eq!(
+            FrameRate::Fps30.to_string().parse::<FrameRate>().unwrap(),
+            FrameRate::Fps30
+        );
+    }
+
+    #[test]
+    fn invalid_values_are_errors() {
+        assert!("90".parse::<FrameRate>().is_err());
+        assert!("".parse::<FrameRate>().is_err());
+    }
+
+    #[test]
+    fn default_is_auto_and_hz_matches() {
+        assert_eq!(FrameRate::default(), FrameRate::Auto);
+        assert_eq!(FrameRate::Auto.as_hz(), None);
+        assert_eq!(FrameRate::Fps30.as_hz(), Some(30));
+        assert_eq!(FrameRate::Fps60.as_hz(), Some(60));
+    }
+
+    const VSYNC: Duration = Duration::from_nanos(16_666_667);
+
+    /// 在 60Hz 循环网格上跑 `ticks` 个唤醒，返回哪些是"到点"。
+    fn simulate(tick: &mut Tick, ticks: u32) -> Vec<u32> {
+        let start = Instant::now();
+        let mut due_at_tick = Vec::new();
+        for index in 0..ticks {
+            let now = start + VSYNC * index;
+            if tick.due_at(now) {
+                tick.mark_at(now);
+                due_at_tick.push(index);
+            }
+        }
+        due_at_tick
+    }
+
+    #[test]
+    fn a_24fps_tick_alternates_three_and_two_vsyncs() {
+        // 24fps 的间隔（策略层的 0.95 提前量由 `interval_for_source` 施加，
+        // 这里直接给 39.58ms，和实际用的一致）。
+        let mut tick = Tick::new(Duration::from_nanos(41_666_667).mul_f64(0.95));
+        let hits = simulate(&mut tick, 240); // 4 秒
+        let gaps: Vec<u32> = hits.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(
+            gaps.iter().all(|gap| *gap == 2 || *gap == 3),
+            "出现了非 3:2 的间隔：{gaps:?}"
+        );
+        assert!(
+            gaps.contains(&2) && gaps.contains(&3),
+            "不是 3:2 交替：{gaps:?}"
+        );
+        let per_second = hits.len() as f64 / 4.0;
+        assert!(
+            (22.0..=26.0).contains(&per_second),
+            "每秒钟拍数 {per_second:.1} 偏离 24"
+        );
+    }
+    #[test]
+    fn a_long_stall_catches_up_once() {
+        let mut tick = Tick::new(Duration::from_millis(41));
+        let start = Instant::now();
+        assert!(tick.due_at(start));
+        tick.mark_at(start);
+        // 卡了 500ms 之后：只补一次，随后重新对齐
+        let late = start + Duration::from_millis(500);
+        assert!(tick.due_at(late));
+        tick.mark_at(late);
+        assert!(!tick.due_at(late + Duration::from_millis(16)));
+    }
+
+    #[test]
+    fn changing_the_period_keeps_the_phase_and_does_not_burst() {
+        let mut tick = Tick::new(VSYNC);
+        let start = Instant::now();
+        assert!(tick.due_at(start));
+        tick.mark_at(start);
+        // 收紧到 24fps 的间隔：已经排好的下一次不该立刻到点挤出来
+        tick.set_every_at(Duration::from_millis(39), start);
+        assert!(!tick.due_at(start + Duration::from_millis(16)));
+        assert!(tick.due_at(start + Duration::from_millis(40)));
+    }
+}
