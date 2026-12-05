@@ -66,6 +66,7 @@ pub fn ErikaVideo(props: ErikaVideoProps, cx: Scope<VideoEvent>) -> impl IntoEle
     let p = player.clone();
     cleanup(move || {
         p.stop();
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         unsafe {
             libc::malloc_trim(0);
         }

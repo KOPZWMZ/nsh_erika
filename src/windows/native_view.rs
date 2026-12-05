@@ -29,10 +29,6 @@
 //! `CopyResource` + 一次 `wait_for_gpu`。细节与后续可选的上游改法见
 //! dev_doc `nsh-erika-architecture.md` §5.7.1。
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-use std::time::{Duration, Instant};
-
 use nsh_core::JsonValue;
 use nsh_platform_windows::{
     ComponentContext, ComponentFactory, NativeComponent,
@@ -52,6 +48,10 @@ use nsh_platform_windows::{
         core::Interface,
     },
 };
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::core::source::export_size;
 use crate::core::source::{FrameImage, FrameRequest, ViewSource};
@@ -80,7 +80,7 @@ pub struct ErikaView {
     // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
     probe: RefCell<Option<crate::core::trace::TickProbe>>,
     /// 心跳线程是否还活着（解绑/卸载时置 `false`）。
-    ticker_alive: Rc<std::sync::atomic::AtomicBool>,
+    ticker_alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// 一张已经能画的帧：打开的纹理 + 包在它上面的 D2D 位图。
@@ -108,7 +108,7 @@ impl ErikaView {
             first_frame: Cell::new(false),
             // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
             probe: RefCell::new(crate::core::trace::TickProbe::from_env()),
-            ticker_alive: Rc::new(std::sync::atomic::AtomicBool::new(false)),
+            ticker_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -251,7 +251,7 @@ impl ErikaView {
         use std::sync::atomic::Ordering;
         // 先停掉旧的（重新绑定时会再起一个）。
         self.ticker_alive.store(false, Ordering::Relaxed);
-        let alive = Rc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
         self.ticker_alive = alive.clone();
         let cx = self.cx.clone();
         std::thread::spawn(move || {
