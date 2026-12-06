@@ -175,6 +175,8 @@ impl ErikaEngine {
                 }
             }
         }
+        #[cfg(target_os = "android")]
+        None
     }
 
     /// Windows：保证 presenter 上挂着一个和当前画布一致的 `FlutterTexture` surface。

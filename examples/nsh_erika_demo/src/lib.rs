@@ -60,7 +60,10 @@ fn register_components_linux(components: &PlatformComponents) {
 fn register_components_window(components: &PlatformComponents) {
     nsh_erika::register(components);
 }
-
+#[native_components(android)]
+fn register_components_android(components: &PlatformComponents) {
+    nsh_erika::register(components);
+}
 /// 当前在哪个页面。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -775,7 +778,7 @@ fn test_danmaku() -> String {
 /// 输出帧率：`NSH_ERIKA_FRAME_RATE=auto|30|60`，默认 `auto`（跟视频源）。
 fn test_frame_rate() -> nsh_erika::FrameRate {
     let Ok(value) = std::env::var("NSH_ERIKA_FRAME_RATE") else {
-        return nsh_erika::FrameRate::default();
+        return nsh_erika::FrameRate::Fps60;
     };
     match value.parse() {
         Ok(rate) => rate,

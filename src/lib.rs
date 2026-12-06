@@ -150,7 +150,7 @@
 
 // Linux 和 Windows 各有一条跑通的出帧路径；其它平台还没有适配,
 // 与其让用户对着一堆上游报错猜,不如在编译期直接说清楚。
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
 compile_error!(
     "nsh-erika 目前只有 Linux（dma-buf）和 Windows（D3D11 共享纹理）两条出帧路径。\
      macOS（Metal 纹理）和 Android（ANativeWindow）还没做。"
@@ -160,11 +160,14 @@ mod core;
 mod danmaku_core;
 #[cfg(target_os = "linux")]
 pub(crate) use linux as backend;
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+pub(crate) use android as backend;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "windows")]
 mod windows;
-
 #[cfg(target_os = "windows")]
 pub(crate) use windows as backend;
 
@@ -275,11 +278,12 @@ pub mod video {
     #[cfg(target_os = "linux")]
     pub use ::erika::DmabufFrame;
 }
+#[cfg(target_os = "android")]
+pub use nsh::Components as PlatformComponents;
 #[cfg(target_os = "linux")]
 pub use nsh_platform_linux::Components as PlatformComponents;
 #[cfg(target_os = "windows")]
 pub use nsh_platform_windows::Components as PlatformComponents;
-
 // ─── 根：只有这几个 ───────────────────────────────────────────────────────────
 
 /// 打开媒体的请求（路径 / URL / HTTP 头 / 起始位置）。上游类型，根上留一份高频的。
