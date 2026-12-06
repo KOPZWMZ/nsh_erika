@@ -107,7 +107,7 @@ impl FrameBinder {
             //      aspect-fit 拉伸 —— 非全屏时字幕变扁那个 bug 顺带没了。
             let export = export_size(source.video_aspect(), width, height);
             // 每个 tick 都更新几何 + 置"要画面"的旗标；**渲不渲由引擎的节流决定**
-            // （`core/engine.rs::frame_tick`：按 `FrameRate` 设置，Auto=源节奏，30/60=固定）。
+            // （`core/schedule.rs` 的 `Schedule::frame`：按 `FrameRate` 设置，Auto=源节奏，30/60=固定）。
             //
             // 为什么节流在引擎侧：宿主只有一个 60Hz 的帧时钟，拿它去猜"内容该多久一帧"
             // 要么被取整（24 → 20fps），要么要自己维护相位。引擎手里有解码器的真实出帧

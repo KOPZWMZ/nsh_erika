@@ -289,12 +289,12 @@ pub use ::erika::PlayerState;
 /// 画面元素与两个构造器：**`erika_video()` = 简化模式**（组件自己建/管引擎），
 /// **`erika_video_for(player)` = 句柄模式**（你给它一台引擎）。
 pub use component::{ErikaVideo, ErikaVideoElement, ErikaVideoProps, erika_video, erika_video_for};
+pub use core::player::ErikaPlayer;
 /// 输出帧率目标：`Auto`（跟视频源）/ `Fps30` / `Fps45` / `Fps60`。
 ///
 /// 句柄用 [`ErikaPlayer::set_frame_rate`]；props 路线用 `ErikaVideoProps::frame_rate`。
 /// 合成模式下弹幕帧率 = 输出帧率，要 60 弹幕请选 `Fps60`。
-pub use core::frame_rate::FrameRate;
-pub use core::player::ErikaPlayer;
+pub use core::schedule::FrameRate;
 /// 会话守卫：**引擎的唯一所有者**，`Drop` 即关机。**只在 `escape-hatch` 下导出。**
 ///
 /// 正常用法**拿不到它** —— 有组件时，守卫由 [`ErikaPlayer::new`] 装进句柄的票据、
