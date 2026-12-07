@@ -875,7 +875,9 @@ fn thread_name(tid: u32) -> String {
         };
         let name = match GetThreadDescription(handle) {
             Ok(description) => {
-                let text = description.to_string().unwrap_or_else(|_| "<none>".to_owned());
+                let text = description
+                    .to_string()
+                    .unwrap_or_else(|_| "<none>".to_owned());
                 // 描述字符串是 LocalAlloc 出来的，必须还回去。
                 let _ = LocalFree(Some(HLOCAL(description.0 as *mut core::ffi::c_void)));
                 text

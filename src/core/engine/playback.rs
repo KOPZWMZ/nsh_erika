@@ -25,6 +25,7 @@ impl ErikaEngine {
             PlaybackCmd::Pause => self.play_or_pause(ctx, false),
             PlaybackCmd::Seek(pos) => self.seek(pos, ctx),
         }
+        self.refresh_frame(ctx);
     }
 
     fn open(&mut self, req: MediaRequest, ctx: &ActorContext<Self>) {

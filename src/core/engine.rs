@@ -77,8 +77,7 @@ pub(crate) struct ErikaEngine {
     /// 不要重新 attach。
     #[cfg(any(target_os = "windows", target_os = "android"))]
     surface_metrics: Option<(u32, u32, f64)>,
-    #[cfg(target_os = "windows")]
-    last_canvas: FrameRequest,
+
     /// Android：已经交给引擎的那块窗口地址（**不拥有**，只用来判断"是不是同一个窗口"）。
     ///
     /// `Some(x)` 且新来的地址也是 `x`、尺寸没变 → `resize_surface`（只重建 targets）；
@@ -118,7 +117,6 @@ impl ErikaEngine {
             tick_probe: crate::core::trace::RateProbe::from_env("engine tick"),
             #[cfg(any(target_os = "windows", target_os = "android"))]
             surface_metrics: None,
-            last_canvas: FrameRequest::default(),
             #[cfg(target_os = "android")]
             attached_window: None,
         }
@@ -250,7 +248,6 @@ impl ErikaEngine {
         // 而这些变化之后 `PositionChanged` 不一定还会来(暂停就彻底不来了),
         // 少了这一句,进度条会一直停在旧位置。
         self.publish_progress(ctx);
-        self.refresh_frame(ctx);
     }
 
     /// 排空 erika 的事件流，把**白名单里的离散事实**翻译成 [`ErikaEvent`] 转发出去。
@@ -328,14 +325,7 @@ impl ThreadActor for ErikaEngine {
             if interval != self.schedule.frame.every() {
                 self.schedule.frame.set_every(interval);
             }
-            #[cfg(target_os = "windows")]
-            {
-                let canvas = *self.request.frame();
-                if canvas != self.last_canvas {
-                    self.last_canvas = canvas;
-                    self.refresh_frame(&ctx);
-                }
-            }
+
             // 1) 音频（硬 deadline）
             if playing && self.schedule.audio_due() {
                 self.pump_audio(); // 只泵音频 / 时钟，不取帧

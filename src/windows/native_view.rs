@@ -82,7 +82,6 @@ pub struct ErikaView {
     /// `NSH_ERIKA_TRACE=1`：每秒一行 tick/paint/frames 统计（和 Linux 共用 `TickProbe`）。
     // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
     probe: RefCell<Option<crate::core::trace::TickProbe>>,
-    canvas: Cell<FrameRequest>,
 }
 
 /// 一张已经能画的帧：打开的纹理 + 包在它上面的 D2D 位图。
@@ -110,7 +109,6 @@ impl ErikaView {
             first_frame: Cell::new(false),
             // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
             probe: RefCell::new(crate::core::trace::TickProbe::from_env()),
-            canvas: Cell::new(FrameRequest::default()),
         }
     }
 }
@@ -147,11 +145,7 @@ impl NativeComponent for ErikaView {
         let aspect = source.video_aspect();
         let export = export_size(aspect, width, height);
 
-        let want = FrameRequest { export, scale };
-        if self.canvas.get() != want {
-            self.canvas.set(want);
-            source.set_canvas(want);
-        }
+        source.set_canvas(FrameRequest { export, scale });
 
         // 取帧：代号变了（或者换了 dc = 设备重置过）才重建位图 —— 建一次要 QI +
         // OpenSharedResource，不能每帧做。
@@ -222,7 +216,6 @@ impl NativeComponent for ErikaView {
                 if let Some(previous) = self.source.replace(source.clone()) {
                     previous.clear_host_waker();
                 }
-                self.canvas.set(FrameRequest::default());
                 let cx = self.cx.clone();
                 source.set_host_waker(Arc::new(move || cx.redraw()));
                 self.cx.redraw();
@@ -231,7 +224,6 @@ impl NativeComponent for ErikaView {
                 if let Some(previous) = self.source.take() {
                     previous.clear_host_waker();
                 }
-                self.canvas.set(FrameRequest::default());
                 log::warn!("erika.video: source={id} 找不到帧源（句柄已经被 drop 了？）");
             }
         }
