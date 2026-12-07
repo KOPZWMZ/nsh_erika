@@ -28,7 +28,7 @@
 //! 以及「没有宿主 tick 时谁来要帧」（Windows 是 `native_view` 自己的 16ms 心跳）。
 
 // `want_frame` 只有"宿主 tick"平台用（Android 没有宿主 tick，见 `pump_frame`）。
-#[cfg(not(target_os = "android"))]
+#[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
 
 use actor_lite::ActorContext;
@@ -131,7 +131,6 @@ impl ErikaEngine {
     }
 
     pub(super) fn pump_frame(&mut self) -> Option<String> {
-        self.last_rendered = false;
         // "要不要出帧"的判据各平台不同：
         //
         // - Linux / Windows 有宿主 tick（GTK frame clock / 控件自己的 `draw`），它们每帧调
@@ -139,14 +138,27 @@ impl ErikaEngine {
         //   一次出帧。
         // - Android **没有**宿主 tick：`SurfaceView` 只是一块画布，不会来敲门。所以判据换成
         //   "窗口挂着没有"，节奏交给 `schedule.frame_due()`（见 `engine.rs::run`）。
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "linux")]
         if !self.request.want_frame.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        #[cfg(target_os = "windows")]
+        if self.frames.has_waker() {
             return None;
         }
         #[cfg(target_os = "android")]
         if self.surface_metrics.is_none() {
             return None;
         }
+        self.render_now()
+    }
+    pub(super) fn refresh_frame(&mut self, ctx: &ActorContext<Self>) {
+        if let Some(reason) = self.render_now() {
+            self.fail(ctx, reason);
+        }
+    }
+    pub(crate) fn render_now(&mut self) -> Option<String> {
+        self.last_rendered = false;
         // 已知本机出不了帧：别再调导出（它只会再失败一次）。音频由 60ms 音频节拍管。
         if self.video_unavailable {
             return None;
@@ -155,6 +167,9 @@ impl ErikaEngine {
         #[cfg(not(target_os = "android"))]
         let (width, height, scale) = {
             let request = *self.request.frame();
+            if request.export.0 == 0 || request.export.1 == 0 {
+                return None;
+            }
             (request.export.0, request.export.1, request.scale)
         };
 
@@ -250,7 +265,6 @@ impl ErikaEngine {
             }
         }
     }
-
     /// Android：把窗口挂到 presenter 上。
     ///
     /// 三件事要一起做对：

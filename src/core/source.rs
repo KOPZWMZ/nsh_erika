@@ -200,6 +200,13 @@ impl FrameSlot {
     pub(crate) fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
         *self.waker.lock().unwrap_or_else(|p| p.into_inner()) = Some(waker);
     }
+    #[cfg(target_os = "windows")]
+    pub(crate) fn has_waker(&self) -> bool {
+        self.waker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
 
     /// 摘掉叫醒回调（控件卸载时）。不摘的话回调会一直攥着宿主的 `ComponentContext`，
     /// 而播放句柄可能比视图活得久。
@@ -360,7 +367,13 @@ impl ViewSource {
     pub(crate) fn set_host_waker(&self, waker: std::sync::Arc<dyn Fn() + Send + Sync>) {
         self.frames.set_waker(waker);
     }
-
+    #[cfg(target_os = "windows")]
+    pub(crate) fn can_present(&self) -> bool {
+        self.frames.has_waker()
+    }
+    pub(crate) fn set_canvas(&self, request: FrameRequest) {
+        *self.request.frame() = request;
+    }
     /// 摘掉叫醒回调（控件卸载 / 换绑时）。
     #[cfg(target_os = "windows")]
     pub(crate) fn clear_host_waker(&self) {
@@ -378,17 +391,21 @@ impl ViewSource {
         size: (u32, u32),
         scale: f64,
     ) {
-        let _ = self.engine.send_cmd(ErikaCmd::Render(RenderCmd::AttachSurface {
-            window,
-            size,
-            scale,
-        }));
+        let _ = self
+            .engine
+            .send_cmd(ErikaCmd::Render(RenderCmd::AttachSurface {
+                window,
+                size,
+                scale,
+            }));
     }
 
     /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）。
     #[cfg(target_os = "android")]
     pub(crate) fn detach_surface(&self) {
-        let _ = self.engine.send_cmd(ErikaCmd::Render(RenderCmd::DetachSurface));
+        let _ = self
+            .engine
+            .send_cmd(ErikaCmd::Render(RenderCmd::DetachSurface));
     }
 
     /// 现在有没有画面可画（**零成本、非阻塞**）。
