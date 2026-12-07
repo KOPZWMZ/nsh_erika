@@ -6,7 +6,7 @@
 //! | 页面 | 建引擎的是 | 有控制条吗 | 验证什么 |
 //! |---|---|---|---|
 //! | ① 生命周期 | `ErikaPlayer::new()`（页面建） | ❌ 只有「返回」 | **进出页面 = 建/销引擎**（首页有线程数读数） |
-//! | ② 外部句柄 | 同上 | ✅ 句柄方法 | 全能力控制：播放/seek/音量/静音/**帧率**/停止 + 进度与事件订阅 |
+//! | ② 外部句柄 | 同上 | ✅ 句柄方法 | 全能力控制：播放/seek/音量/静音/**帧率**/停止 + 进度与事件订阅 + **渲染/解码帧率读数** |
 //! | ③ 内部自建 | `erika_video().src(uri)`（组件建） | ✅ 只走 props | 纯声明式：`playing` / `volume` / `muted` / `rate` / `frame_rate` 控制 + `on_progress` / `on_ended` 读回 + `command` 做 seek |
 //!
 //! 三个页面都是**独立组件**，所以「进入 = 建实例」「返回 = 实例销毁」。引擎的生死：
@@ -565,6 +565,39 @@ pub fn ExternalPage() -> impl IntoElement {
         }
     };
 
+    // 帧率读数：**每秒**采一次 `frame_counters()`，看两个数。
+    //
+    // - `渲染`：上游的**呈现**次数（`rendered_video_frames`）—— 每一拍真的画了一张图就 +1，
+    //   重复渲同一帧**也算**，所以它 ≈ 节拍（`Fps60` 就是 ≈60/s）；
+    // - `解码`：上游**解出**的帧数（`decoded_video_frames`）—— 只有真的解出新内容才 +1，
+    //   这才是"视频真正的帧率"（24fps 的源就是 ≈24/s）。
+    //
+    // 所以 `渲染 60 / 解码 24` = 同一帧被重复呈现了 2.5 遍（`Auto` 才会降到 24/24）；
+    // 反过来 `解码` 掉而 `渲染` 不掉 = 没内容可画（网络/解码跟不上）。
+    //
+    // 计数器是**单调递增**的，没有"每秒清零"这种接口 —— 基线放在本地（`Cell`），
+    // 所以这个读数只影响自己，不会干扰引擎。
+    let fps_line = signal(String::from("渲染 --/s · 解码 --/s"));
+    let _fps_ticker = stored(set_interval(Duration::from_secs(1), {
+        let player = player.clone();
+        // (上一次的 rendered, 上一次的 decoded, 采样时刻)
+        let last = std::cell::Cell::new(None::<(u64, u64, std::time::Instant)>);
+        move || {
+            let Some(counters) = player.frame_counters() else {
+                fps_line.set("渲染 --/s · 解码 --/s（会话已注销）".to_string());
+                return;
+            };
+            let now = std::time::Instant::now();
+            if let Some((prev_rendered, prev_decoded, at)) = last.get() {
+                let dt = now.duration_since(at).as_secs_f64().max(0.001);
+                let rendered = counters.rendered.saturating_sub(prev_rendered) as f64 / dt;
+                let decoded = counters.decoded.saturating_sub(prev_decoded) as f64 / dt;
+                fps_line.set(format!("渲染 {rendered:.1}/s · 解码 {decoded:.1}/s"));
+            }
+            last.set(Some((counters.rendered, counters.decoded, now)));
+        }
+    }));
+
     // 画面容器的尺寸（`on_layout` 给），配合视频宽高比算内接矩形。
     let stage_size = signal(Size::<Points>::default());
 
@@ -665,7 +698,8 @@ pub fn ExternalPage() -> impl IntoElement {
                     )
                 })
                 .text_color(move || theme().muted_foreground),
-            ),
+            )
+            .child(text(move || fps_line.get()).text_color(move || theme().muted_foreground)),
     )
 }
 

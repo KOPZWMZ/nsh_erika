@@ -220,7 +220,7 @@ impl FrameBinder {
             if let Some(probe) = tick_probe.borrow_mut().as_mut() {
                 let now = Instant::now();
                 probe.note_busy(now.saturating_duration_since(tick_started));
-                if probe.tick(now, generation, swapped) {
+                if probe.tick(now, swapped) {
                     probe.print(now);
                 }
             }

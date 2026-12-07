@@ -4,33 +4,42 @@
 //! 判断：没有分配、没有时间查询、没有日志格式化。往里加东西时守住这条 ——
 //! 需要"每帧都算"的观测量不算诊断，不该放这里。
 //!
-//! 三个探针，各回答一个问题：
+//! # 这里只放「耗时」和「分布」
 //!
-//! | 探针 | 在哪用 | 回答 |
-//! |---|---|---|
-//! | [`RateProbe`] | `engine.rs` 的 `run` 循环 | 引擎线程每秒醒几次、这一轮出帧了没有 |
-//! | [`TimingsProbe`] | `engine/render.rs::pump_frame` | erika 内部各阶段耗时（pump/sub/video/audio/danmaku/render） |
-//! | [`TickProbe`] | 控件的 tick：Linux 的 `linux/frames.rs`、Windows 的 `windows/native_view.rs` | 宿主每秒 tick/paint 几次、引擎发了几帧、最大间隔 |
+//! **帧率 / 背压这类计数器不在这里**：它们已经是公共 API
+//! （[`ViewSource::frame_counters`](crate::video::ViewSource::frame_counters) /
+//! `ErikaPlayer::frame_counters`），随时可读、跨平台、调用方自己做差分。
+//! 在探针里再打一遍只是重复，而且会让人误以为那是唯一来源。
 //!
-//! 两行一起看就能分清"是谁在降频"：
+//! 探针只留下这两类 API 给不了的东西：
+//!
+//! - **耗时**：`busy`（宿主 tick 回调自己的活）、`export` / `gdk`（Linux 的 dma-buf
+//!   平铺与 GSK 导入，全链路唯一没被 erika 统计覆盖的两段）；
+//! - **分布**：`gaps[]` 把相邻 tick 的间隔按"丢了几个刷新周期"分桶 —— 这是判断
+//!   「每帧都慢一点」还是「平时准、偶尔停三帧」的唯一手段，平均值看不出来。
+//!
+//! # [`TickProbe`]：宿主侧每秒一行
 //!
 //! ```text
 //! NSH_ERIKA_TRACE=1 nsh run
-//! [nsh-erika] engine tick ≈100/s render=true has_media=true
-//! [nsh-erika] tick ≈60/s paint ≈60/s frames ≈60/s maxgap=18ms
+//! [nsh-erika] tick ≈60/s paint ≈60/s maxgap=18ms stalls=0 gaps[准=60 +1=0 +2=0 +3↑=0] export=1.2ms gdk=0.4ms busy=0.8/2.1ms
 //! ```
 //!
-//! - `engine tick` 在、`tick` 不出现 → 宿主那份 tick 停了（Linux：GTK frame clock；Windows：NSH 不再重绘）；
-//! - `render=false has_media=true` → 门禁挡住了：Windows 没有控件接货 / Android 没有窗口 /
-//!   本机出帧路径已经被 latch 成不可用。**画面和声音会一起停**（帧节拍同时是音频泵）；
-//! - 两个都在但 `frames < tick` → 引擎出帧跟不上，看 `耗时 …` 那行（[`TimingsProbe`]）。
+//! - `tick`：宿主的**呈现时机**来了几次（Linux：GTK frame clock 回调；Windows：NSH 调 `draw`）；
+//! - `paint`：真的把新画面换上去了几次（每 tick 至多一次）；
+//! - `maxgap` / `stalls` / `gaps[...]`：这一秒的间隔分布；
+//! - `busy`：tick 回调**自己**的耗时（不含等 vsync）。`busy ≈ 19ms` = 我们的活干不完；
+//!   `busy ≈ 1ms` 但 `tick` 只有 52/s = 宿主/合成器没给到 60Hz；
+//! - `export` / `gdk`：**只有 Linux 有值**（别的平台恒 0）。
 //!
-//! 另外还有几条**只为确认"有没有出画"**的一次性日志，不是探针（见各自的注释）：
-//! `第一帧 dma-buf …`（`frames.rs`）、`erika.video: tick …`（每 120 tick 一行）。
-//! 导入 / 导出失败则会写进 `status().error`，不只打日志。
+//! ⚠️ `tick` 彻底停了（最小化 / 控件卸载）时**每秒不会有任何输出** —— "这一行消失"本身就是结论。
+//! ⚠️ 不要拿 `GdkFrameClock::fps()` 当基准：实测窗口被挡住、tick 掉到 1/s 时它照样报
+//! 57.8 —— 那是 GTK 按 refresh interval 估的**显示器**刷新率，不是实际出帧率。
+//!
+//! macOS 的 tick 会来自 `CVDisplayLink`/`CAMetalLayer`，那时可以复用这套计数。
 
-// ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：本文件全部是临时诊断（`NSH_ERIKA_TRACE=1` 才跑），
-// 收尾时连同 `core/timings.rs` 和三个调用点（engine / engine/render / linux/frames）一起删。
+// ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：本文件是临时诊断（`NSH_ERIKA_TRACE=1` 才跑），
+// 收尾时连同 `core/timings.rs` 和调用点（`linux/frames.rs` / `windows/native_view.rs`）一起删。
 use std::time::{Duration, Instant};
 
 /// 统一的开关判断：`NSH_ERIKA_TRACE=1`（任何非空、非 `0` 的值）。
@@ -40,123 +49,16 @@ pub(crate) fn enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// 一个"每秒打一行"的计数器。
-pub(crate) struct RateProbe {
-    label: &'static str,
-    started: Instant,
-    count: u64,
-}
+/// 间隔分布的桶数：0 / 1 / 2 / 3+ 个丢失的刷新周期。
+const GAP_BUCKETS: usize = 4;
+/// 60Hz 的刷新周期（毫秒）。显示器不是 60Hz 时桶边界会整体偏移，
+/// 但"整数倍"这个形状仍然是判据（见上一轮实测：50/66/83ms = 3/4/5 个周期）。
+const REFRESH_MS: f64 = 1000.0 / 60.0;
 
-impl RateProbe {
-    /// 开关打开时返回 `Some`，否则 `None`。
-    ///
-    /// 关掉时调用点只剩一次 `Option::as_mut()` 判断，没有分配、没有时间查询。
-    pub(crate) fn from_env(label: &'static str) -> Option<Self> {
-        enabled().then(|| Self {
-            label,
-            started: Instant::now(),
-            count: 0,
-        })
-    }
-
-    /// 计一次。跨过 1 秒就打印 `≈N/s <detail>`；`detail` 只在真要打印时才求值。
-    pub(crate) fn tick(&mut self, detail: impl FnOnce() -> String) {
-        self.count += 1;
-        let elapsed = self.started.elapsed();
-        if elapsed < Duration::from_secs(1) {
-            return;
-        }
-        let rate = self.count as f64 / elapsed.as_secs_f64();
-        eprintln!("[nsh-erika] {} ≈{rate:.0}/s {}", self.label, detail());
-        self.started = Instant::now();
-        self.count = 0;
-    }
-}
-
-/// 每 60 次出帧打一行 erika 自己记的各阶段耗时（毫秒）。
+/// 宿主侧的 tick 统计：每秒一行，回答"宿主到底掉没掉帧、慢在我们还是它"。
 ///
-/// 引擎线程吃满 CPU 时，这一行直接指出是字幕光栅、视频上传、弹幕排版还是合成。
-pub(crate) struct TimingsProbe {
-    count: u64,
-    /// 上次打印时的解码帧数 / 背压丢弃数，用来算增量。
-    ///
-    /// 这两个数回答"解码到底跟不跟得上"：
-    /// - `≈N 帧/s` 对比源帧率（24fps 源就该是 24/s）⇒ 跟得上
-    /// - `背压丢帧` 一旦不为 0 ⇒ 队列满了在丢，解码真落后
-    last_decoded: u64,
-    last_drops: u64,
-    /// 这段统计的起点，用来把增量换成"每秒"。
-    window_start: Instant,
-}
-
-impl TimingsProbe {
-    pub(crate) fn from_env() -> Option<Self> {
-        let now = Instant::now();
-        enabled().then_some(Self {
-            count: 0,
-            last_decoded: 0,
-            last_drops: 0,
-            window_start: now,
-        })
-    }
-
-    /// 记一次出帧；够 60 次就取一次快照打一行。
-    ///
-    /// 开销：仅在打印那一帧克隆一次 `runtime_snapshot()`。
-    pub(crate) fn tick(&mut self, presenter: &erika::presenter::PresenterRuntime) {
-        self.count += 1;
-        if self.count % 60 != 0 {
-            return;
-        }
-        let snapshot = presenter.runtime_snapshot();
-
-        let decoded = snapshot.stats.decoded_video_frames;
-        let drops = snapshot.stats.video_frame_backpressure_drops;
-        let (delta_decoded, delta_drops) = (
-            decoded.saturating_sub(self.last_decoded),
-            drops.saturating_sub(self.last_drops),
-        );
-        self.last_decoded = decoded;
-        self.last_drops = drops;
-
-        // 解码跟没跟上：`≈N/s` 对比源帧率（24fps 源就该是 24/s）；
-        // `背压丢帧` 一旦不为 0，就说明队列满了在丢 —— 那是解码真落后
-        let elapsed = self.window_start.elapsed().as_secs_f64().max(0.001);
-        log::info!(
-            "erika.video: 视频流 ≈{:.1} 帧/s 背压丢帧 +{}",
-            delta_decoded as f64 / elapsed,
-            delta_drops,
-        );
-        self.window_start = Instant::now();
-    }
-}
-
-/// `NSH_ERIKA_TRACE=1` 时控件侧的 tick 统计：每秒一行，专门回答"宿主到底掉没掉帧"。
-///
-/// 两个平台共用（tick 的来源不同：Linux 是 GTK frame clock 的回调，Windows 是 NSH 每帧调
-/// 的 `draw`），所以统计口径一样：`tick` 是宿主敲了几次门、`paint` 是我们换上画面几次、
-/// `frames` 是引擎发布了几帧。
-///
-/// ```text
-/// [nsh-erika] tick ≈60/s paint ≈60/s frames ≈60/s maxgap=18ms
-/// [nsh-erika] tick ≈1/s  paint ≈1/s  frames ≈1/s  maxgap=1000ms
-/// ```
-///
-/// - `tick`：帧时钟回调次数/s —— 出帧频率的**唯一来源**；
-/// - `paint`：真正换上新纹理的次数/s（每 tick 至多一次）；
-/// - `frames`：引擎**发布到帧槽的帧数**增量/s（`FrameSlot::generation` 的增量，引擎发布到帧槽的
-///   次数都算）。`frames > paint` = 引擎出了、控件没换上；`frames < tick` = 引擎跟不上。
-///   三个数一起看就能定位断点：
-///   - `frames < tick` → 引擎出帧没跟上（去看 `erika.video: 耗时 …`）；
-///   - `frames ≈ tick > paint` → 引擎在出帧，但控件这边没换上（贴图/取帧间隙）；
-///   - `tick` 自己掉了 → GTK/合成器限频，和上面两者无关。
-/// - `maxgap`：这一秒里相邻两次 tick 的最大间隔，掉帧时明显大于 1/60s。
-///
-/// ⚠️ tick 彻底停了（最小化）时**每秒不会有任何输出** —— "这一行消失"本身就是结论。
-/// ⚠️ 不要拿 `GdkFrameClock::fps()` 当基准：实测窗口被挡住、tick 掉到 1/s 时它照样报
-/// 57.8 —— 那是 GTK 按 refresh interval 估的**显示器**刷新率，不是实际出帧率。
-///
-/// macOS 的 tick 会来自 `CVDisplayLink`/`CAMetalLayer`，那时可以复用这套计数。
+/// 两个平台共用（tick 的来源不同：Linux 是 GTK frame clock 的回调，Windows 是 NSH
+/// 按需调的 `draw`），统计口径只保留两边都成立的部分：`tick` / `paint` / 间隔分布 / busy。
 pub(crate) struct TickProbe {
     started: Instant,
     ticks: u32,
@@ -175,25 +77,12 @@ pub(crate) struct TickProbe {
     /// - `busy ≈ 1~2ms` 但 tick 只有 52/s ⇒ 不是我们的活，是 GTK/合成器没给到 60Hz
     busy_sum: Duration,
     busy_max: Duration,
-    /// 上次打印时的帧槽 `generation`，用来算每秒发布帧数。
-    last_generation: u64,
-    /// 这一秒内帧槽 `generation` 前进了多少（= 引擎发布了几帧）。
-    published: u64,
-    /// 第一次打印还没有基线（否则会把"从开播到现在的总帧数"当成每秒帧数）。
-    primed: bool,
 }
 
-/// 间隔分布的桶数：0 / 1 / 2 / 3+ 个丢失的刷新周期。
-const GAP_BUCKETS: usize = 4;
-/// 60Hz 的刷新周期（毫秒）。显示器不是 60Hz 时桶边界会整体偏移，
-/// 但"整数倍"这个形状仍然是判据（见上一轮实测：50/66/83ms = 3/4/5 个周期）。
-const REFRESH_MS: f64 = 1000.0 / 60.0;
-
 impl TickProbe {
+    /// 开关打开时返回 `Some`，否则 `None`。
     pub(crate) fn from_env() -> Option<Self> {
-        let on = std::env::var_os("NSH_ERIKA_TRACE")
-            .is_some_and(|value| !value.is_empty() && value != "0");
-        on.then(|| Self {
+        enabled().then(|| Self {
             started: Instant::now(),
             ticks: 0,
             paints: 0,
@@ -202,9 +91,6 @@ impl TickProbe {
             gap_buckets: [0; GAP_BUCKETS],
             busy_sum: Duration::ZERO,
             busy_max: Duration::ZERO,
-            last_generation: 0,
-            published: 0,
-            primed: false,
         })
     }
 
@@ -220,15 +106,8 @@ impl TickProbe {
     }
 
     /// 记一次 tick；返回 `true` 表示该打印了（由调用方补上状态再调 [`Self::print`]）。
-    pub(crate) fn tick(&mut self, now: Instant, generation: u64, painted: bool) -> bool {
+    pub(crate) fn tick(&mut self, now: Instant, painted: bool) -> bool {
         self.ticks += 1;
-        if !self.primed {
-            self.last_generation = generation;
-        } else {
-            // 累加这一秒内的每一段增量（一次 tick 拿到的可能就是全部）。
-            self.published += generation.saturating_sub(self.last_generation);
-            self.last_generation = generation;
-        }
         self.paints += u32::from(painted);
         if let Some(last) = self.last {
             let gap = now.saturating_duration_since(last);
@@ -245,17 +124,14 @@ impl TickProbe {
     /// 打印这一秒的统计并清零。
     pub(crate) fn print(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.started);
-        let per_second = |count: u64| count as f64 / elapsed.as_secs_f64();
-        // 第一行只用来建基线（否则会把"开播以来的总数"当成每秒值）。
-        let published = if self.primed { self.published } else { 0 };
+        let per_second = |count: u32| f64::from(count) / elapsed.as_secs_f64();
         let (export_us, gdk_us) = crate::core::timings::last();
         // stalls = 这一秒里"没踩点"的间隔数（丢 1 个刷新周期以上）
         let stalls: u32 = self.gap_buckets[1..].iter().sum();
         eprintln!(
-            "[nsh-erika] tick ≈{:.0}/s paint ≈{:.0}/s frames ≈{:.0}/s maxgap={:.0}ms stalls={} gaps[准={} +1={} +2={} +3↑={}] export={:.1}ms gdk={:.1}ms busy={:.1}/{:.1}ms",
-            per_second(self.ticks.into()),
-            per_second(self.paints.into()),
-            per_second(published),
+            "[nsh-erika] tick ≈{:.0}/s paint ≈{:.0}/s maxgap={:.0}ms stalls={} gaps[准={} +1={} +2={} +3↑={}] export={:.1}ms gdk={:.1}ms busy={:.1}/{:.1}ms",
+            per_second(self.ticks),
+            per_second(self.paints),
             self.max_gap.as_secs_f64() * 1000.0,
             stalls,
             self.gap_buckets[0],
@@ -275,7 +151,5 @@ impl TickProbe {
         self.gap_buckets = [0; GAP_BUCKETS];
         self.busy_sum = Duration::ZERO;
         self.busy_max = Duration::ZERO;
-        self.published = 0;
-        self.primed = true;
     }
 }

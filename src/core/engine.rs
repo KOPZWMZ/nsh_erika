@@ -51,12 +51,7 @@ pub(crate) struct ErikaEngine {
     /// 白名单里的离散事实（状态 / 缓冲 / 轨道 / 选轨 / 错误）翻译成事件转发，
     /// 其余（含 `PositionChanged`）直接丢。
     player_events: Receiver<PlayerEvent>,
-    /// 上一轮是否真的出了帧(只给 `NSH_ERIKA_TRACE` 探针看,不参与逻辑)
-    last_rendered: bool,
 
-    /// `NSH_ERIKA_TRACE=1` 时每秒打一行"引擎醒了多少次"(诊断用)
-    // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
-    tick_probe: Option<crate::core::trace::RateProbe>,
     /// 本机**没有可用的出帧路径**（导出失败或控件侧导入失败）。
     ///
     /// 一次置上、不再清除（换片也不清：这是机器能力，不是媒体状态，见 `playback.rs::open`）。
@@ -82,9 +77,6 @@ pub(crate) struct ErikaEngine {
     /// 所以不会因为对象释放被复用（见 `android/frames.rs`）。
     #[cfg(target_os = "android")]
     attached_window: Option<usize>,
-    /// 诊断（`NSH_ERIKA_TRACE=1`）：每 60 次出帧一行各阶段耗时，实现在 `trace.rs`。
-    // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
-    timings_probe: Option<crate::core::trace::TimingsProbe>,
 
     /// 源出帧速率的统计窗口：`(窗口起点, 窗口起点时的解码帧数)`。
     source_interval: Option<Duration>,
@@ -100,12 +92,9 @@ impl ErikaEngine {
             error: None,
             player_events,
             video_unavailable: false,
-            timings_probe: crate::core::trace::TimingsProbe::from_env(),
             source_interval: None,
-            last_rendered: false,
             frame_rate: FrameRate::Auto,
             schedule: Schedule::new(),
-            tick_probe: crate::core::trace::RateProbe::from_env("engine tick"),
             #[cfg(any(target_os = "windows", target_os = "android"))]
             surface_metrics: None,
             #[cfg(target_os = "android")]
@@ -335,13 +324,6 @@ impl ThreadActor for ErikaEngine {
                 if playing {
                     self.publish_progress(&ctx);
                 }
-            }
-            // 诊断（`NSH_ERIKA_TRACE=1`，实现在 `trace.rs`）
-            if let Some(probe) = self.tick_probe.as_mut() {
-                // "这一轮到底出帧了没有 / 有没有媒体" —— 卡顿时先看这两个。
-                let (render, media) =
-                    (self.last_rendered, self.presenter.player().has_open_media());
-                probe.tick(|| format!("render={render} has_media={media}"));
             }
             self.forward_player_events(&ctx)
         }

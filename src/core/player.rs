@@ -83,9 +83,11 @@
 use crate::core::cmd::{ErikaCmd, PlaybackCmd, SettingsCmd, SubtitleCmd};
 
 use crate::core::engine::ErikaEngine;
+use crate::core::registry::resolve;
 use crate::core::schedule::FrameRate;
 use crate::core::session::{ErikaSession, RESIDENT_SESSION};
 
+use crate::core::source::FrameCounters;
 #[cfg(feature = "escape-hatch")]
 use crate::core::source::ViewSource;
 
@@ -489,7 +491,10 @@ impl ErikaPlayer {
     pub fn frame_rate(&self) -> FrameRate {
         self.engine.get_state().frame_rate
     }
-
+    /// 获取当前的视频解码帧数，引擎渲染帧数。
+    pub fn frame_counters(&self) -> Option<FrameCounters> {
+        resolve(self.id).map(|s| s.frame_counters())
+    }
     /// 订阅**事件流**:erika 的离散事件(状态 / 缓冲 / 轨道 / 选轨 / 错误)逐条转发过来。
     ///
     /// 用途是"**在发生的那一刻**知道":播完切下一集([`ErikaEvent::Ended`](crate::events::ErikaEvent::Ended))、

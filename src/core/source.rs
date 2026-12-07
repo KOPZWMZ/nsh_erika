@@ -130,6 +130,52 @@ pub(crate) struct FrameSlot {
     /// 放这里而不是 `ErikaStatus`：它是**帧的元信息**，控件每帧都要，而状态通道的语义是
     /// "变了才发"。一次写 + 每帧原子读，比每帧填结构体再判等便宜得多。
     video_size: AtomicU64,
+    /// 上游累计的解码帧数（镜像 `PresenterStats::decoded_video_frames`）。
+    decoded: AtomicU64,
+    /// 上游累计的**交付**帧数（镜像 `PresenterStats::rendered_video_frames`）。
+    rendered: AtomicU64,
+}
+
+/// 引擎侧的帧计数器快照（**单调递增，不清零**）。
+///
+/// 两个数都是**镜像上游的累计值**，但口径不同 —— 这是最容易看错的地方：
+///
+/// | 字段 | 上游数的是什么 | 24fps 源 + `FrameRate::Fps60` |
+/// |---|---|---|
+/// | `rendered` | 每一拍**真的画了一张图**（重复渲同一帧也算） | ≈ 60/s |
+/// | `decoded` | **真的解出了几帧新内容** | ≈ 24/s |
+///
+/// 也就是说 `rendered` ≈ 节拍数（`Fps60` 就是 60），`decoded` 才是"视频真正的帧率"。
+/// 两个速率的比值 = 同一帧被重复呈现了几遍（60/24 = 2.5 遍），
+/// 而 `decoded - rendered` 反过来才是"解出来了没画出去"（背压 / 跟不上）。
+///
+/// 三平台都有值，包括 Android —— 那边 erika 直画窗口、我们拿不到帧载荷，但上游照样会数。
+///
+/// 用法：**调用方自己存上一次的值做差分**，没有"每秒清零"这种入口 ——
+/// 读者去写生产者的计数器必然丢计数。
+///
+/// ```ignore
+/// let mut last: Option<(FrameCounters, Instant)> = None;
+/// // 每秒一次：
+/// let now = Instant::now();
+/// let cur = source.frame_counters();
+/// if let Some((prev, at)) = last {
+///     let dt = now.duration_since(at).as_secs_f64();
+///     let out = cur.rendered.saturating_sub(prev.rendered) as f64 / dt;
+///     let dec = cur.decoded.saturating_sub(prev.decoded) as f64 / dt;
+///     eprintln!("render {out:.1}/s  decode {dec:.1}/s");
+/// }
+/// last = Some((cur, now));
+/// ```
+///
+/// ⚠️ 两个字段是分别读的，中间可能被引擎写一次 —— 并发下它们可能差一帧，
+/// 对"算个速率/看个倍率"没有影响，所以故意不为此加锁。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameCounters {
+    /// **解出**的帧数（上游累计）：只有真的解出新内容才 +1。
+    pub decoded: u64,
+    /// **呈现**次数（上游累计）：每一拍真的画了一张图就 +1，重复渲同一帧也算。
+    pub rendered: u64,
 }
 
 impl FrameSlot {
@@ -140,7 +186,20 @@ impl FrameSlot {
             #[cfg(target_os = "windows")]
             waker: Mutex::new(None),
             video_size: AtomicU64::new(0),
+            decoded: AtomicU64::new(0),
+            rendered: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn get_counters(&self) -> FrameCounters {
+        FrameCounters {
+            decoded: self.decoded.load(Ordering::Relaxed), // ← 拷的是 u64
+            rendered: self.rendered.load(Ordering::Relaxed),
+        }
+    }
+    pub(crate) fn set_counters(&self, decoded: u64, rendered: u64) {
+        self.decoded.store(decoded, Ordering::Relaxed); // ← 幂等镜像
+        self.rendered.store(rendered, Ordering::Relaxed);
     }
 
     pub(crate) fn set_video_size(&self, size: Option<(u32, u32)>) {
@@ -316,7 +375,13 @@ impl ViewSource {
         source.bound.store(true, Ordering::Relaxed); // 克隆共享同一个 Arc，注册表里那份也变了
         Some(source)
     }
-
+    /// 帧计数器快照（`decoded` / `rendered`，单调递增）。
+    ///
+    /// **不做差分、不清零**：调用方自己记住上一次的值，用 `Δ/Δt` 算速率即可。
+    /// 见 [`FrameCounters`] 的文档。
+    pub fn frame_counters(&self) -> FrameCounters {
+        self.frames.get_counters()
+    }
     pub(crate) fn is_bound(&self) -> bool {
         self.bound.load(Ordering::Relaxed)
     }

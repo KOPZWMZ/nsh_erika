@@ -193,7 +193,7 @@ impl NativeComponent for ErikaView {
         // 正确分工：**谁产生新帧，谁叫醒宿主** —— 引擎发布时通过 `FrameSlot` 的 waker
         // 调一次 `ComponentContext::redraw()`（见 `source.rs::FrameSlot::wake_host`）。
         if let Some(probe) = self.probe.borrow_mut().as_mut()
-            && probe.tick(Instant::now(), generation, painted)
+            && probe.tick(Instant::now(), painted)
         {
             probe.print(Instant::now());
         }

@@ -93,7 +93,6 @@ impl ErikaEngine {
         }
     }
     pub(crate) fn render_now(&mut self) -> Option<String> {
-        self.last_rendered = false;
         // 已知本机出不了帧：别再调导出（它只会再失败一次）。音频由 60ms 音频节拍管。
         if self.video_unavailable {
             return None;
@@ -126,18 +125,15 @@ impl ErikaEngine {
             // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
             crate::core::timings::record_export(micros);
         }
-        // 诊断：各阶段耗时，实现在 `trace.rs`（`NSH_ERIKA_TRACE=1` 才动）。
-        // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
-        if let Some(probe) = self.timings_probe.as_mut() {
-            probe.tick(&self.presenter);
-        };
         #[cfg(target_os = "linux")]
         match result {
             Ok(Some(frame)) => {
                 use crate::core::source::FrameImage;
                 use std::sync::Arc;
                 self.frames.publish(Arc::new(FrameImage::Dmabuf(frame)));
-                self.last_rendered = true;
+                let stats = self.presenter.stats();
+                self.frames
+                    .set_counters(stats.decoded_video_frames, stats.rendered_video_frames);
                 None
             }
             Ok(None) => None, // 暂停/无新帧：保留上一张
@@ -156,9 +152,10 @@ impl ErikaEngine {
             }
             let time = self.presenter.media_time().as_secs_f64();
             match self.presenter.render_tick(time) {
-                Ok(_) => {
+                Ok(stats) => {
                     self.publish_win_frame();
-
+                    self.frames
+                        .set_counters(stats.decoded_video_frames, stats.rendered_video_frames);
                     None
                 }
                 // 单帧失败不算"本机没有出帧路径"（可能是瞬时错误），记一次边沿日志。
@@ -176,8 +173,9 @@ impl ErikaEngine {
         {
             let time = self.presenter.media_time().as_secs_f64();
             match self.presenter.render_tick(time) {
-                Ok(_) => {
-                    self.last_rendered = true;
+                Ok(stats) => {
+                    self.frames
+                        .set_counters(stats.decoded_video_frames, stats.rendered_video_frames);
                     None
                 }
                 // 单帧失败**不算**"本机没有出帧路径"：窗口刚换、swapchain 正在重建、
@@ -334,6 +332,5 @@ impl ErikaEngine {
         }
         self.frames
             .publish(Arc::new(FrameImage::SharedTexture(frame)));
-        self.last_rendered = true;
     }
 }
