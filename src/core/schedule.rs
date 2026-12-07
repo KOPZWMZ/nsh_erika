@@ -28,7 +28,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 const EARLY: Duration = Duration::from_millis(10); // 可以接受的提前量
-const AUDIO_MARGIN: Duration = Duration::from_millis(60); // 留多少余量
+
 // ──────────────────────────── 出帧节流：策略 ────────────────────────────
 //
 // 周期取多少由 [`FrameRate`] 决定（机制：相位累加、到点判断、改周期，都在下面的 `Tick`）：
@@ -76,7 +76,6 @@ pub(super) fn frame_interval(rate: FrameRate, source_interval: Option<Duration>)
 }
 pub(super) struct Schedule {
     pub(super) frame: Tick,
-    pub(super) audio: Tick,
     pub(super) progress: Tick, // 100ms
 }
 
@@ -90,26 +89,16 @@ impl Schedule {
         const PROGRESS_EVERY: Duration = Duration::from_millis(100);
         Self {
             frame: Tick::new(FASTEST),
-            audio: Tick::new(AUDIO_MARGIN),
             progress: Tick::new(PROGRESS_EVERY),
         }
     }
-    pub(super) fn audio_refilled(&mut self) {
-        self.audio.restart();
-    }
-    pub(super) fn next_wait(&self, playing: bool) -> Duration {
+
+    pub(super) fn next_wait(&self) -> Duration {
         let earliest = self.frame.next.min(self.progress.next);
-        let earliest = if playing {
-            earliest.min(self.audio.next)
-        } else {
-            earliest
-        };
+
         earliest
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(1))
-    }
-    pub(super) fn audio_due(&self) -> bool {
-        self.audio.due_at(Instant::now() + EARLY)
     }
     pub(super) fn frame_due(&self) -> bool {
         self.frame.due()
@@ -186,10 +175,7 @@ impl Tick {
     pub(super) fn set_every(&mut self, every: Duration) {
         self.set_every_at(every, Instant::now());
     }
-    /// 从"现在"重新计时（不是按计划累加）。给事件驱动的节拍用。
-    pub(super) fn restart(&mut self) {
-        self.next = Instant::now() + self.every;
-    }
+
     fn due_at(&self, now: Instant) -> bool {
         now >= self.next
     }

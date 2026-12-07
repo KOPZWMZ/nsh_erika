@@ -273,7 +273,7 @@ pub mod events {
 /// [`ErikaVideo`]。
 #[cfg(feature = "escape-hatch")]
 pub mod video {
-    pub use crate::core::source::{FrameImage, FrameRequest, ViewSource};
+    pub use crate::core::source::{CanvasSize, FrameImage, ViewSource};
     #[cfg(target_os = "windows")]
     pub use crate::windows::frames::SharedTexture;
     #[cfg(target_os = "linux")]

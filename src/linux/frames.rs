@@ -17,7 +17,7 @@ use std::time::Instant;
 use gtk::prelude::*;
 use nsh_platform_linux::gtk4 as gtk;
 
-use crate::core::source::{FrameImage, FrameRequest, ViewSource, export_size};
+use crate::core::source::{CanvasSize, FrameImage, ViewSource, export_size};
 
 /// `DRM_FORMAT_ABGR8888`（内存里是 R,G,B,A，对应 erika 的 R8G8B8A8_UNORM）。
 const FOURCC_ABGR8888: u32 = 0x3432_4241;
@@ -112,7 +112,7 @@ impl FrameBinder {
             // 为什么节流在引擎侧：宿主只有一个 60Hz 的帧时钟，拿它去猜"内容该多久一帧"
             // 要么被取整（24 → 20fps），要么要自己维护相位。引擎手里有解码器的真实出帧
             // 计数，判断"该不该渲"在那里最准。
-            source.request_frame(FrameRequest {
+            source.set_canvas(CanvasSize {
                 export,
                 scale,
             });

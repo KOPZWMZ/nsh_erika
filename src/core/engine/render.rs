@@ -28,13 +28,12 @@
 //! 以及「**谁让这一次渲发生**」（Linux：宿主 tick 要帧；Windows / Android：引擎自己的节拍）。
 
 // `want_frame` 只剩 Linux 用（Windows / Android 的门禁是别的信号，见 `pump_frame`）。
-#[cfg(target_os = "linux")]
-use std::sync::atomic::Ordering;
 
 use actor_lite::ActorContext;
 
 use super::ErikaEngine;
-use crate::core::cmd::RenderCmd;
+#[cfg(target_os = "android")]
+use crate::core::cmd::CanvasCmd;
 
 impl ErikaEngine {
     /// 出帧握手命令。
@@ -42,12 +41,10 @@ impl ErikaEngine {
     /// `Wake`（Linux / Windows）：宿主想要一帧，返回 `true`。
     /// Android 的两条是"挂上 / 摘下窗口"，其中 attach 之后**立刻渲一帧**（不等下一个节拍）。
     // Linux / Windows 用不到 `ctx`（那边没有"挂窗口"这种会失败的命令），Android 用得到。
-    #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
-    pub(super) fn on_render(&mut self, cmd: RenderCmd, ctx: &ActorContext<Self>) -> bool {
+    #[cfg(target_os = "android")]
+    pub(super) fn on_render(&mut self, cmd: CanvasCmd, ctx: &ActorContext<Self>) -> bool {
         match cmd {
-            RenderCmd::Wake => true,
-            #[cfg(target_os = "android")]
-            RenderCmd::AttachSurface {
+            CanvasCmd::AttachSurface {
                 window,
                 size,
                 scale,
@@ -68,8 +65,7 @@ impl ErikaEngine {
                 }
                 true
             }
-            #[cfg(target_os = "android")]
-            RenderCmd::DetachSurface => {
+            CanvasCmd::DetachSurface => {
                 self.detach_android_surface();
                 false
             }
@@ -140,10 +136,7 @@ impl ErikaEngine {
         // - Android：画布（窗口）挂着 —— erika 直接往 `ANativeWindow` 上画。
         //
         // 注意「节奏」不在这里：三个平台一样，都由 `schedule.frame_due()` 决定（见 `run`）。
-        #[cfg(target_os = "linux")]
-        if !self.request.want_frame.swap(false, Ordering::AcqRel) {
-            return None;
-        }
+
         #[cfg(target_os = "windows")]
         if !self.frames.has_waker() {
             return None;
@@ -168,11 +161,15 @@ impl ErikaEngine {
         // Android 不用这两个值（窗口尺寸在 attach 时已经交给 erika），cfg 掉免得 unused。
         #[cfg(not(target_os = "android"))]
         let (width, height, scale) = {
-            let request = *self.request.frame();
-            if request.export.0 == 0 || request.export.1 == 0 {
+            let canvas_size = *self.canvas.size();
+            if canvas_size.export.0 == 0 || canvas_size.export.1 == 0 {
                 return None;
             }
-            (request.export.0, request.export.1, request.scale)
+            (
+                canvas_size.export.0,
+                canvas_size.export.1,
+                canvas_size.scale,
+            )
         };
 
         // Linux：导出这一帧（线性 dma-buf → `FrameImage::Dmabuf`）。Windows 的分支在下面。
@@ -204,7 +201,6 @@ impl ErikaEngine {
                 self.update_source_frame_interval();
                 self.frames.publish(Arc::new(FrameImage::Dmabuf(frame)));
                 self.last_rendered = true;
-                self.schedule.audio_refilled();
                 None
             }
             Ok(None) => None, // 暂停/无新帧：保留上一张
@@ -224,17 +220,14 @@ impl ErikaEngine {
             let time = self.presenter.media_time().as_secs_f64();
             match self.presenter.render_tick(time) {
                 Ok(_) => {
-                    self.pump_failed = false;
                     self.publish_win_frame();
-                    self.schedule.audio_refilled();
+
                     None
                 }
                 // 单帧失败不算"本机没有出帧路径"（可能是瞬时错误），记一次边沿日志。
                 Err(e) => {
-                    if !self.pump_failed {
-                        self.pump_failed = true;
-                        log::warn!("erika.video: render_tick 失败: {e}");
-                    }
+                    log::warn!("erika.video: render_tick 失败: {e}");
+
                     None
                 }
             }
@@ -247,21 +240,17 @@ impl ErikaEngine {
             let time = self.presenter.media_time().as_secs_f64();
             match self.presenter.render_tick(time) {
                 Ok(_) => {
-                    self.pump_failed = false;
                     // `Auto` 帧率靠它估源的出帧间隔（和 Linux 的出帧分支同一件事）。
                     self.update_source_frame_interval();
                     self.last_rendered = true;
-                    self.schedule.audio_refilled();
                     None
                 }
                 // 单帧失败**不算**"本机没有出帧路径"：窗口刚换、swapchain 正在重建、
                 // 甚至 `surfaceDestroyed` 比 detach 命令先到，都会让某一帧失败。
                 // 和 Windows 一样按瞬时错误处理，只记一次边沿日志。
                 Err(e) => {
-                    if !self.pump_failed {
-                        self.pump_failed = true;
-                        log::warn!("erika.video: Android render_tick 失败: {e}");
-                    }
+                    log::warn!("erika.video: Android render_tick 失败: {e}");
+
                     None
                 }
             }
@@ -411,30 +400,5 @@ impl ErikaEngine {
         self.frames
             .publish(Arc::new(FrameImage::SharedTexture(frame)));
         self.last_rendered = true;
-    }
-
-    /// 音频泵：**只**喂音频 / 推进时钟 / 推进解码,不取帧、不建纹理。
-    ///
-    /// 只在播放中做 —— 暂停时 `render_tick` 泵不出任何音频,白花合成的时间。
-    /// 正常出帧时这一步由渲染顺带完成;这条只在**连续 60ms 没有渲染**时兜底
-    /// （窗口隐藏 / 被限频 / 没有视频轨）。
-    pub(super) fn pump_audio(&mut self) {
-        let time = self.presenter.media_time().as_secs_f64();
-        match self.presenter.render_tick(time) {
-            // 边沿标记：失败记一次，成功后复位，下次再坏才会再报。
-            Ok(_) => {
-                self.pump_failed = false;
-                // Windows：这条泵也会产出新画面（没有人 tick 要帧的时代替了控件那条），
-                // 所以发布 + 叫醒宿主要在这里做，否则画面又只能等下一次交互才动。
-                #[cfg(target_os = "windows")]
-                self.publish_win_frame();
-            }
-            Err(e) => {
-                if !self.pump_failed {
-                    self.pump_failed = true;
-                    log::warn!("nsh-erika: audio pump: {e}");
-                }
-            }
-        }
     }
 }

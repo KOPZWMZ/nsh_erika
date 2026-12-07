@@ -22,7 +22,7 @@ use crate::core::player::{
     DanmakuDensity, DanmakuFilter, DanmakuPaint, DanmakuPlacement, DanmakuText, SubtitleSnapshot,
 };
 use crate::core::schedule::{FrameRate, Schedule, frame_interval};
-use crate::core::source::{FrameRequest, FrameSlot, Request};
+use crate::core::source::{Canvas, FrameSlot};
 use crate::danmaku::DanmakuSnapshot;
 use crate::state::{ErikaProgress, ErikaStatus};
 
@@ -43,8 +43,8 @@ pub(crate) struct ErikaEngine {
 
     /// 帧邮箱（和句柄共享）：导出成功后写进去，渲染层每帧来拉
     frames: Arc<FrameSlot>,
-    /// 渲染握手（和句柄共享）：要不要帧 / 画布尺寸 / DPI
-    request: Arc<Request>,
+    ///  画布尺寸 / DPI
+    canvas: Canvas,
     /// 最近一次错误：**只有 [`fail`](Self::fail) 写**
     error: Option<String>,
     /// erika 的事件流。播放中 `PositionChanged` 每 2ms 一条,所以每轮排空：
@@ -66,9 +66,6 @@ pub(crate) struct ErikaEngine {
 
     /// 输出帧率目标。`SettingsCmd::FrameRate` 改它，`frame_interval` 读它。
     frame_rate: FrameRate,
-    /// 保活泵失败过。`render_tick` 会继续重试（可能只是一次瞬时错误），
-    /// 所以这是**边沿**标记：失败记一次、成功就复位，日志不刷屏。
-    pump_failed: bool,
     schedule: Schedule,
     /// Windows：presenter 上当前挂着的出图面尺寸 `(宽, 高, DPI 缩放)`。
     ///
@@ -98,17 +95,16 @@ pub(crate) struct ErikaEngine {
     source_window: Option<(std::time::Instant, u64)>,
 }
 impl ErikaEngine {
-    pub(crate) fn new(frames: Arc<FrameSlot>, request: Arc<Request>) -> Self {
+    pub(crate) fn new(frames: Arc<FrameSlot>, canvas: Canvas) -> Self {
         let presenter = new_presenter().unwrap_or_else(|e| panic!("{e}"));
         let player_events = presenter.player().subscribe();
         Self {
             presenter,
             frames,
-            request,
+            canvas,
             error: None,
             player_events,
             video_unavailable: false,
-            pump_failed: false,
             timings_probe: crate::core::trace::TimingsProbe::from_env(),
             source_window: None,
             last_rendered: false,
@@ -131,7 +127,8 @@ impl ErikaEngine {
     /// 顺手发布状态 —— `Wake` 每帧都来,发布是白烧;其余各族处理完立刻发布一次。
     fn on_cmd(&mut self, cmd: ErikaCmd, ctx: &ActorContext<Self>) -> bool {
         match cmd {
-            ErikaCmd::Render(c) => return self.on_render(c, ctx), // Wake → true
+            #[cfg(target_os = "android")]
+            ErikaCmd::Canvas(c) => return self.on_render(c, ctx), // Wake → true
             ErikaCmd::Playback(c) => self.on_playback(c, ctx),
             ErikaCmd::Settings(c) => self.on_settings(c, ctx),
             ErikaCmd::Danmaku(c) => self.on_danmaku(c, ctx),
@@ -304,8 +301,7 @@ impl ActorCore for ErikaEngine {
 impl ThreadActor for ErikaEngine {
     fn run(mut self, mut ctx: ActorContext<Self>) {
         loop {
-            let playing = self.presenter.is_playing() && self.presenter.player().has_open_media();
-            let next_wait = self.schedule.next_wait(playing);
+            let next_wait = self.schedule.next_wait();
             // 睡到"下一个 deadline"或者"来命令"为止。命令只负责处理，不直接决定出帧 ——
             // 出帧由下面的 `frame_due` 判断（宿主每 16ms 敲门，渲不渲由节流说了算）。
             match ctx.recv_cmd_timeout(next_wait) {
@@ -314,7 +310,7 @@ impl ThreadActor for ErikaEngine {
                 Err(CmdWait::Closed) => break, // stop() 或所有句柄都没了
                 _ => break,                    // CmdWait 是 non_exhaustive，留个兜底
             };
-
+            let playing = self.presenter.is_playing() && self.presenter.player().has_open_media();
             // 出帧节流的周期按**设置**算（`Auto` 跟源，30/60 固定）。源帧率估计每 500ms
             // 更新一次，这里每轮比一次；变了才改（`set_every` 保留相位，不会挤出一串到点）。
             let source_interval = {
@@ -326,20 +322,14 @@ impl ThreadActor for ErikaEngine {
                 self.schedule.frame.set_every(interval);
             }
 
-            // 1) 音频（硬 deadline）
-            if playing && self.schedule.audio_due() {
-                self.pump_audio(); // 只泵音频 / 时钟，不取帧
-                self.schedule.audio_refilled();
-            }
-
-            // 2) 出帧（软 deadline，且必须有人要）
+            // 1) 出帧（软 deadline，且必须有人要）
             if self.schedule.frame_due() {
                 if let Some(reason) = self.pump_frame() {
                     self.fail(&ctx, reason);
                 }
                 self.schedule.frame_advance(); // 渲没渲都推进，否则永远“过期”
             }
-            // 3) 进度（可合并）
+            // 2) 进度（可合并）
             if self.schedule.progress_due() {
                 self.schedule.progress_advance();
                 if playing {

@@ -4,7 +4,6 @@
 //! flush 音频环、open 要重建解码器并清视觉 —— 那些协调方法在 presenter 上是 private,
 //! 所以这一族**没有一条**能直连 `erika::Player`(实测直连就会音画不同步)。
 
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use actor_lite::ActorContext;
@@ -125,7 +124,6 @@ impl ErikaEngine {
         }
         // 画面作废 + 复位请求旗标，否则 stop 之后第一条 Wake 可能把旧帧又推出去
         self.frames.clear();
-        self.request.want_frame.store(false, Ordering::Release);
         self.control(ctx, "stop", PresenterRuntime::stop);
     }
 }

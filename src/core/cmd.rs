@@ -64,7 +64,8 @@ pub(crate) enum ErikaCmd {
     /// 字幕样式(外观 / 版面)与延迟:同样是整包只在 presenter 上。
     Subtitle(SubtitleCmd),
     /// 渲染握手:动的是引擎自己的出帧路径和帧槽,和媒体无关。
-    Render(RenderCmd),
+    #[cfg(target_os = "android")]
+    Canvas(CanvasCmd),
     /// 控件侧判断本机从此不出帧：导入 dma-buf 失败（Linux）、拿不到共享纹理（Windows）……
     ///
     /// 从适配层发回来的信号 —— 引擎不知道也不区分"导出坏了"还是"导入坏了"：
@@ -178,9 +179,8 @@ pub(crate) enum SubtitleCmd {
 /// **Android 多两条**：那边宿主给的不是"要帧"而是"一块画布"——erika 自己建 swapchain
 /// 直接往 `ANativeWindow` 上画（见 `android/frames.rs`）。所以命令面变成
 /// "挂上 / 摘下这块窗口"，出帧由引擎自己的节拍决定（Android 没有宿主 tick）。
-pub(crate) enum RenderCmd {
-    /// 要一帧(渲染层每帧至多投一次,引擎侧 `swap` 合并)。
-    Wake,
+#[cfg(target_os = "android")]
+pub(crate) enum CanvasCmd {
     /// Android：把一块窗口交给引擎（erika 从此直接往上画）。
     ///
     /// `window` 是**随命令移交**的一份 `ANativeWindow` 引用：引擎处理完就放掉
@@ -189,7 +189,6 @@ pub(crate) enum RenderCmd {
     ///
     /// 同一个窗口 + 同一个尺寸再来一次 = `resize_surface`（只重建 targets）；
     /// 换了窗口 = 重新 attach。
-    #[cfg(target_os = "android")]
     AttachSurface {
         /// 一块 `Surface` 背后的窗口，随命令移交一份引用。
         window: crate::android::frames::NativeWindow,
@@ -200,6 +199,5 @@ pub(crate) enum RenderCmd {
     },
     /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）——`detach_surface`，
     /// 之后不再出帧，但音频照常泵（`render_tick` 没有 surface 时是安全的：它只跳过绘制）。
-    #[cfg(target_os = "android")]
     DetachSurface,
 }
