@@ -27,6 +27,8 @@
 //! 「要不要出帧 / 音频泵」这套策略是跨平台的，分平台的只有两件事：「怎么导出这一帧」，
 //! 以及「没有宿主 tick 时谁来要帧」（Windows 是 `native_view` 自己的 16ms 心跳）。
 
+// `want_frame` 只有"宿主 tick"平台用（Android 没有宿主 tick，见 `pump_frame`）。
+#[cfg(not(target_os = "android"))]
 use std::sync::atomic::Ordering;
 
 use actor_lite::ActorContext;
@@ -35,10 +37,42 @@ use super::ErikaEngine;
 use crate::core::cmd::RenderCmd;
 
 impl ErikaEngine {
-    /// 出帧握手命令。返回值 = 本轮要不要出帧（`Wake` 恒为 `true`）。
-    pub(super) fn on_render(&mut self, cmd: RenderCmd, _ctx: &ActorContext<Self>) -> bool {
+    /// 出帧握手命令。
+    ///
+    /// `Wake`（Linux / Windows）：宿主想要一帧，返回 `true`。
+    /// Android 的两条是"挂上 / 摘下窗口"，其中 attach 之后**立刻渲一帧**（不等下一个节拍）。
+    // Linux / Windows 用不到 `ctx`（那边没有"挂窗口"这种会失败的命令），Android 用得到。
+    #[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+    pub(super) fn on_render(&mut self, cmd: RenderCmd, ctx: &ActorContext<Self>) -> bool {
         match cmd {
             RenderCmd::Wake => true,
+            #[cfg(target_os = "android")]
+            RenderCmd::AttachSurface {
+                window,
+                size,
+                scale,
+            } => {
+                match self.attach_android_surface(window, size, scale) {
+                    // 第一次挂上就出一帧：不要等 `schedule.frame_due()`（最坏 42ms 黑屏）。
+                    Ok(()) => {
+                        if let Some(reason) = self.pump_frame() {
+                            self.fail(ctx, reason);
+                        }
+                    }
+                    // 挂不上 = 本机没有出帧路径（和 Windows 的 `ensure_win_surface` 同级）。
+                    Err(reason) => {
+                        if let Some(message) = self.latch_video_unavailable(reason) {
+                            self.fail(ctx, message);
+                        }
+                    }
+                }
+                true
+            }
+            #[cfg(target_os = "android")]
+            RenderCmd::DetachSurface => {
+                self.detach_android_surface();
+                false
+            }
         }
     }
 
@@ -98,14 +132,27 @@ impl ErikaEngine {
 
     pub(super) fn pump_frame(&mut self) -> Option<String> {
         self.last_rendered = false;
-        // 取一次请求快照：swap(false) = 读并复位，否则引擎会一直以为"被需要"
+        // "要不要出帧"的判据各平台不同：
+        //
+        // - Linux / Windows 有宿主 tick（GTK frame clock / 控件自己的 `draw`），它们每帧调
+        //   `request_frame()` 置位 `want_frame`；`swap(false)` = 读并复位，所以一次请求只兑现
+        //   一次出帧。
+        // - Android **没有**宿主 tick：`SurfaceView` 只是一块画布，不会来敲门。所以判据换成
+        //   "窗口挂着没有"，节奏交给 `schedule.frame_due()`（见 `engine.rs::run`）。
+        #[cfg(not(target_os = "android"))]
         if !self.request.want_frame.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        #[cfg(target_os = "android")]
+        if self.surface_metrics.is_none() {
             return None;
         }
         // 已知本机出不了帧：别再调导出（它只会再失败一次）。音频由 60ms 音频节拍管。
         if self.video_unavailable {
             return None;
         }
+        // Android 不用这两个值（窗口尺寸在 attach 时已经交给 erika），cfg 掉免得 unused。
+        #[cfg(not(target_os = "android"))]
         let (width, height, scale) = {
             let request = *self.request.frame();
             (request.export.0, request.export.1, request.scale)
@@ -175,8 +222,107 @@ impl ErikaEngine {
                 }
             }
         }
+        // Android：erika 自己建 swapchain、直接提交到 `ANativeWindow` ——
+        // 既不跟我们"交出一帧"，也不经过帧槽。所以这里**只有一个调用**：
+        // 让它把该画的东西画进窗口（顺带泵音频、推进解码）。
         #[cfg(target_os = "android")]
-        None
+        {
+            let time = self.presenter.media_time().as_secs_f64();
+            match self.presenter.render_tick(time) {
+                Ok(_) => {
+                    self.pump_failed = false;
+                    // `Auto` 帧率靠它估源的出帧间隔（和 Linux 的出帧分支同一件事）。
+                    self.update_source_frame_interval();
+                    self.last_rendered = true;
+                    self.schedule.audio_refilled();
+                    None
+                }
+                // 单帧失败**不算**"本机没有出帧路径"：窗口刚换、swapchain 正在重建、
+                // 甚至 `surfaceDestroyed` 比 detach 命令先到，都会让某一帧失败。
+                // 和 Windows 一样按瞬时错误处理，只记一次边沿日志。
+                Err(e) => {
+                    if !self.pump_failed {
+                        self.pump_failed = true;
+                        log::warn!("erika.video: Android render_tick 失败: {e}");
+                    }
+                    None
+                }
+            }
+        }
+    }
+
+    /// Android：把窗口挂到 presenter 上。
+    ///
+    /// 三件事要一起做对：
+    ///
+    /// 1. **同一个窗口 + 同一个尺寸** → `resize_surface`（只重建 targets，不换 surface）；
+    /// 2. **换了窗口** → 重新 `attach_surface`（erika 会接管新的窗口，旧的它自己还）；
+    /// 3. **移交进来的那份引用** → 处理完就放掉（`NativeWindow` 的 `Drop`）。
+    ///    erika 在 `attach_surface` 内部自己 acquire 了它需要的那几份，
+    ///    所以这里释放不会让它拿到悬空窗口。
+    #[cfg(target_os = "android")]
+    fn attach_android_surface(
+        &mut self,
+        window: crate::android::frames::NativeWindow,
+        size: (u32, u32),
+        scale: f64,
+    ) -> Result<(), String> {
+        let width = size.0.max(1);
+        let height = size.1.max(1);
+        let addr = window.addr();
+        let same = self.attached_window == Some(addr);
+        let result = if same && self.surface_metrics.is_some() {
+            self.presenter.resize_surface(width, height, scale)
+        } else {
+            // `raw_display` 传 0：Android 用内置的 `AndroidDisplayHandle`（见上游
+            // `renderer/wgpu.rs` 的 `WgpuSurfaceKind::AndroidNativeWindow` 分支）。
+            let handle = erika::WgpuSurfaceHandle::new(
+                erika::WgpuSurfaceKind::AndroidNativeWindow,
+                window.raw() as u64,
+                0,
+                width,
+                height,
+                scale,
+            );
+            self.presenter
+                .attach_surface(erika::PlatformSurface::Wgpu(handle))
+        };
+        // 移交的那份引用到此为止（成功失败都要还）。
+        drop(window);
+        match result {
+            Ok(()) => {
+                self.attached_window = Some(addr);
+                self.surface_metrics = Some((width, height, scale));
+                log::info!(
+                    "erika.video: Android 出图面 {width}x{height} scale={scale}（{}）",
+                    if same { "resize" } else { "attach" }
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.attached_window = None;
+                self.surface_metrics = None;
+                Err(format!("Android 出图面挂不上: {e}"))
+            }
+        }
+    }
+
+    /// Android：把窗口摘下来（`surfaceDestroyed` / 控件卸载）。
+    ///
+    /// 之后 `pump_frame` 直接返回（`surface_metrics` 是 `None`），而 `pump_audio` 照旧
+    /// 每 60ms 调一次 `render_tick` —— 上游在没有 surface 时只跳过绘制（`warp`/present
+    /// 那一步返回 `Ok(false)`），音频和时钟继续走，所以副作用就是"后台继续放声音"。
+    #[cfg(target_os = "android")]
+    fn detach_android_surface(&mut self) {
+        if self.attached_window.is_none() {
+            return;
+        }
+        match self.presenter.detach_surface() {
+            Ok(()) => log::info!("erika.video: Android 出图面已摘"),
+            Err(e) => log::warn!("erika.video: Android detach_surface 失败: {e}"),
+        }
+        self.attached_window = None;
+        self.surface_metrics = None;
     }
 
     /// Windows：保证 presenter 上挂着一个和当前画布一致的 `FlutterTexture` surface。
@@ -228,7 +374,7 @@ impl ErikaEngine {
     #[cfg(target_os = "windows")]
     fn publish_win_frame(&mut self) {
         use crate::core::source::FrameImage;
-        use crate::windows::frame::SharedTexture;
+        use crate::windows::frames::SharedTexture;
         use std::sync::Arc;
 
         // SAFETY 之外的一层约定：上游 `into_raw()` 已经 AddRef，拿到的引用归我们。

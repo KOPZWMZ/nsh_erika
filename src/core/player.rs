@@ -642,6 +642,30 @@ impl ErikaPlayer {
         self.player.track_selection()
     }
 
+    /// 视频轨的原始尺寸（`None` = 还没 probe 完 / 没有视频轨）。
+    ///
+    /// 用途：**宿主按视频比例摆画面**。erika 把画面铺满它拿到的窗口
+    /// （`attach_surface` 的 metrics 就是窗口大小），所以窗口必须恰好是视频矩形，
+    /// 否则画面被拉伸、弹幕/字幕会溢到黑边上。
+    ///
+    /// - Android：`erika_video()` 的 `SurfaceView` 由 NSH 按元素盒铺满 →
+    ///   把元素做成视频比例（`aspect_ratio` 或算好的宽高）即可；
+    /// - Linux / Windows：控件自己算内接矩形，这个方法给应用做"居中留黑边"用。
+    ///
+    /// 值随 `ErikaEvent::TracksChanged` 更新（打开时 probe 完才有）。
+    pub fn video_size(&self) -> Option<(u32, u32)> {
+        self.media_tracks()
+            .iter()
+            .find(|track| track.kind == erika::TrackKind::Video && track.width > 0)
+            .map(|track| (track.width, track.height))
+    }
+
+    /// 视频宽高比（宽 / 高），给 `aspect_ratio(…)` 或自己算内接矩形用。
+    pub fn video_aspect(&self) -> Option<f32> {
+        self.video_size()
+            .map(|(width, height)| width as f32 / height as f32)
+    }
+
     /// 章节列表(打开时读出来的;没有就是空)。UI 做章节跳转用。
     pub fn chapters(&self) -> Vec<ChapterInfo> {
         self.player.chapters()

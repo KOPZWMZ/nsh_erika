@@ -410,6 +410,10 @@ pub fn ExternalPage() -> impl IntoElement {
         }
     });
 
+    // 视频宽高比：打开后 probe 完才有，`TracksChanged` 到了就更新。
+    let aspect = signal(player.video_aspect());
+    let aspect_player = player.clone();
+
     // ② 事件：只在"发生的那一刻"用（`StateChanged` 自带新状态，所以这条任务不用持句柄）
     let mut events = player.subscribe_events();
     spawn(async move {
@@ -427,7 +431,11 @@ pub fn ExternalPage() -> impl IntoElement {
                     error.set(Some(text.clone()));
                     println!("Erika 引擎出错了: {text}");
                 }
-                ErikaEvent::TracksChanged => println!("轨道改变了"),
+                ErikaEvent::TracksChanged => {
+                    // 打开后 probe 完才知道视频宽高比：拿到了就更新，画面按它摆。
+                    aspect.set(aspect_player.video_aspect());
+                    println!("轨道改变了");
+                }
                 ErikaEvent::TrackSelectionChanged(_) => println!("选择了轨道"),
                 ErikaEvent::Buffering(buffering) => println!("缓冲状态: {buffering}"),
                 ErikaEvent::Resync { missed } => println!("事件落后，丢了 {missed} 条"),
@@ -531,18 +539,37 @@ pub fn ExternalPage() -> impl IntoElement {
         }
     };
 
+    // 画面容器的尺寸（`on_layout` 给），配合视频宽高比算内接矩形。
+    let stage_size = signal(Size::<Points>::default());
+
     // 页面自己 open + play + 挂弹幕：所以**不传 `src`**（组件不该再开一遍 —— 换片那条
     // 路径会清掉弹幕轨），也不写 `playing`（不干预）。画面只负责显示。
     let video = nsh_erika::erika_video_for(player.clone()).flex_1();
-    let stage = if overlay_probe_enabled {
-        stack().flex_1().child(video).child(overlay_probe())
+    let stage: AnyElement = if overlay_probe_enabled {
+        stack()
+            .flex_1()
+            .child(video)
+            .child(overlay_probe())
+            .into_element()
     } else if let Some(layer) = canvas_layer {
         stack()
             .flex_1()
             .child(video)
             .child(nsh_erika::danmaku_layer(player.clone(), layer))
+            .into_element()
     } else {
-        stack().flex_1().child(video)
+        view()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .on_layout(move |bounds: &Bounds<Points>| stage_size.set(bounds.size))
+            .child(
+                view()
+                    .w(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).0)))
+                    .h(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).1)))
+                    .child(video),
+            )
+            .into_element()
     };
     // 复现 koplay：视频在 Screen 里（nav_stack/nav_page），而不是直接挂 window content。
     let stage = if nav_probe_enabled {
@@ -767,12 +794,32 @@ pub fn InternalPage() -> impl IntoElement {
 
 /// 片源：`TEST_VIDEO`，默认仓库里的 `media/tiny.mkv`。
 fn test_video() -> String {
-    std::env::var("TEST_VIDEO").unwrap_or_else(|_| "../../media/tiny.mkv".to_string())
+    std::env::var("TEST_VIDEO")
+        .unwrap_or_else(|_| "http://192.168.110.22:8765/video.mkv".to_string())
 }
 
 /// 弹幕：`TEST_DANMAKU`，`off` = 不挂。
+/// 把 `aspect` 的矩形内接到容器里（宽 / 高，居中由父容器负责）。
+///
+/// 和 `nsh_erika` 内部那份 `fit_size` 是同一个公式：erika 把画面铺满窗口，
+/// 所以窗口必须恰好是视频矩形。
+fn fit_video(aspect: Option<f32>, size: Size<Points>) -> (f32, f32) {
+    let (width, height) = (size.width.0, size.height.0);
+    match aspect {
+        Some(aspect) if aspect.is_finite() && aspect > 0.0 && width > 0.0 && height > 0.0 => {
+            if width / height > aspect {
+                (height * aspect, height)
+            } else {
+                (width, width / aspect)
+            }
+        }
+        _ => (width, height),
+    }
+}
+
 fn test_danmaku() -> String {
-    std::env::var("TEST_DANMAKU").unwrap_or_else(|_| "../../media/danmaku.json".to_string())
+    std::env::var("TEST_DANMAKU")
+        .unwrap_or_else(|_| "http://192.168.110.22:8765/danmaku.json".to_string())
 }
 
 /// 输出帧率：`NSH_ERIKA_FRAME_RATE=auto|30|60`，默认 `auto`（跟视频源）。
@@ -812,8 +859,39 @@ struct Snapshot {
     names: Vec<(String, usize)>,
 }
 
+/// Windows：取一个线程的描述名（`GetThreadDescription`，Win10 1607+）。
+///
+/// 拿不到就返回 `<none>`：线程数照样算，只是名字归到 `<none>` 一栏。
+#[cfg(target_os = "windows")]
+fn thread_name(tid: u32) -> String {
+    use windows::Win32::Foundation::{CloseHandle, HLOCAL, LocalFree};
+    use windows::Win32::System::Threading::{
+        GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let Ok(handle) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) else {
+            return "<none>".to_owned();
+        };
+        let name = match GetThreadDescription(handle) {
+            Ok(description) => {
+                let text = description.to_string().unwrap_or_else(|_| "<none>".to_owned());
+                // 描述字符串是 LocalAlloc 出来的，必须还回去。
+                let _ = LocalFree(Some(HLOCAL(description.0 as *mut core::ffi::c_void)));
+                text
+            }
+            Err(_) => "<none>".to_owned(),
+        };
+        let _ = CloseHandle(handle);
+        name
+    }
+}
+
 impl Snapshot {
-    #[cfg(target_os = "linux")]
+    /// Linux **和 Android**：两边都是 Linux 内核，`/proc/self` 都能读（App 读自己的
+    /// `/proc` 是允许的）。Rust 里 `target_os = "linux"` 对 Android **不成立**，所以这里
+    /// 两个都得列上。
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn now() -> Self {
         let mut names: std::collections::BTreeMap<String, usize> = Default::default();
         let mut threads = 0;
@@ -846,9 +924,17 @@ impl Snapshot {
                 };
                 let target = target.to_string_lossy();
                 fds += 1;
-                if target.contains("dma-buf") || target.contains("dmabuf") {
+                // Android 的图形设备不叫 /dev/dri：kgsl（高通）、mali、dma_heap 都可能出现。
+                if target.contains("dma-buf")
+                    || target.contains("dmabuf")
+                    || target.contains("dma_heap")
+                {
                     fd_dmabuf += 1;
-                } else if target.contains("/dev/dri") {
+                } else if target.contains("/dev/dri")
+                    || target.contains("/dev/kgsl")
+                    || target.contains("/dev/mali")
+                    || target.contains("/dev/kgsl-3d0")
+                {
                     fd_dri += 1;
                 }
             }
@@ -885,8 +971,102 @@ impl Snapshot {
         }
     }
 
-    /// 别的平台没有等价物：返回 0，界面上显示 0 —— **不代表没有泄漏**。
-    #[cfg(not(target_os = "linux"))]
+    /// Windows：没有 `/proc`，用 Win32 的等价物（见下面 `now` 的那份实现）。
+    ///
+    /// | 指标 | Linux/Android | Windows |
+    /// |---|---|---|
+    /// | 线程数 + 名字 | `/proc/self/task/*/comm` | ToolHelp 快照 + `GetThreadDescription` |
+    /// | RSS | `VmRSS` | `GetProcessMemoryInfo().WorkingSetSize` |
+    /// | fd 数 | `/proc/self/fd` | `GetProcessHandleCount`（句柄数） |
+    /// | dma-buf / GPU fd | fd 的 link target | **无等价**：恒为 0，只能看句柄总数趋势 |
+    /// | PSS 拆分 | `smaps_rollup` | **无等价**：恒为 0 |
+    ///
+    /// ⚠️ 这份实现**没有在 Windows 上编译验证过**（开发机只编 Linux/Android）。
+    #[cfg(target_os = "windows")]
+    fn now() -> Self {
+        use std::collections::BTreeMap;
+
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                Thread32Next,
+            },
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::{
+                GetCurrentProcess, GetCurrentProcessId, GetProcessHandleCount,
+                GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+            },
+        };
+
+        let mut names: BTreeMap<String, usize> = Default::default();
+        let mut threads = 0;
+        let pid = unsafe { GetCurrentProcessId() };
+        // 线程：一遍 ToolHelp 快照，按 owner pid 过滤；名字走 GetThreadDescription（Win10 1607+）。
+        match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) } {
+            Ok(snapshot) => {
+                let mut entry = THREADENTRY32 {
+                    dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { Thread32First(snapshot, &mut entry) }.is_ok() {
+                    loop {
+                        if entry.th32OwnerProcessID == pid {
+                            threads += 1;
+                            let name = thread_name(entry.th32ThreadID);
+                            *names.entry(name).or_insert(0) += 1;
+                        }
+                        if unsafe { Thread32Next(snapshot, &mut entry) }.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = unsafe { CloseHandle(snapshot) };
+            }
+            Err(_) => {}
+        }
+
+        // 内存：工作集字节数 / 1024 = KiB，和 Linux 那边的 `VmRSS` 同量级。
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        let rss_kb = if unsafe {
+            GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut counters,
+                std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            )
+        }
+        .is_ok()
+        {
+            counters.WorkingSetSize as u64 / 1024
+        } else {
+            0
+        };
+
+        // 句柄数：Windows 上的"fd 数"。GPU/驱动泄漏会体现在这里（分不出对象类型）。
+        let mut handles = 0u32;
+        let fds = if unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut handles) }.is_ok() {
+            handles as usize
+        } else {
+            0
+        };
+
+        Self {
+            threads,
+            rss_kb,
+            fds,
+            // 这两项在 Windows 上没有等价物：**0 不代表没有泄漏**。
+            fd_dmabuf: 0,
+            fd_dri: 0,
+            pss_anon: 0.0,
+            pss_file: 0.0,
+            pss_shmem: 0.0,
+            names: names.into_iter().collect(),
+        }
+    }
+
+    /// 其它平台（macOS 等）还没有等价实现：返回 0，界面上显示 0
+    /// —— **不代表没有泄漏**。
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows")))]
     fn now() -> Self {
         Self {
             threads: 0,

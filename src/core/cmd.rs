@@ -169,13 +169,37 @@ pub(crate) enum SubtitleCmd {
     Delay(i64),
 }
 
-/// 渲染握手。只有 `Wake` 一条。
+/// 渲染握手。
 ///
-/// 宿主(GTK 控件)不提供别的信号 —— 它不持有 GPU 设备，也没有"窗口可见性"事件可转。
-/// 没人要帧时引擎按 60ms 的音频节拍自己泵（见 `engine/render.rs`），所以没有
-/// "遮挡 / 不可见 / 暂停出帧"之类的命令，也不需要。出帧只有"各平台那一条路"，
-/// 也没有"换设备 / 换后端"之类的命令。
+/// Linux / Windows 只有 `Wake` 一条：宿主(GTK 控件 / D2D 控件)不提供别的信号 ——
+/// 它不持有 GPU 设备，也没有"窗口可见性"事件可转。没人要帧时引擎按 60ms 的音频节拍
+/// 自己泵（见 `engine/render.rs`），所以没有"遮挡 / 不可见 / 暂停出帧"之类的命令。
+///
+/// **Android 多两条**：那边宿主给的不是"要帧"而是"一块画布"——erika 自己建 swapchain
+/// 直接往 `ANativeWindow` 上画（见 `android/frames.rs`）。所以命令面变成
+/// "挂上 / 摘下这块窗口"，出帧由引擎自己的节拍决定（Android 没有宿主 tick）。
 pub(crate) enum RenderCmd {
     /// 要一帧(渲染层每帧至多投一次,引擎侧 `swap` 合并)。
     Wake,
+    /// Android：把一块窗口交给引擎（erika 从此直接往上画）。
+    ///
+    /// `window` 是**随命令移交**的一份 `ANativeWindow` 引用：引擎处理完就放掉
+    /// （`NativeWindow::drop` → `ANativeWindow_release`），而 erika 在
+    /// `attach_surface` 内部会自己 acquire 它要的那几份，所以不会出现"悬空窗口"。
+    ///
+    /// 同一个窗口 + 同一个尺寸再来一次 = `resize_surface`（只重建 targets）；
+    /// 换了窗口 = 重新 attach。
+    #[cfg(target_os = "android")]
+    AttachSurface {
+        /// 一块 `Surface` 背后的窗口，随命令移交一份引用。
+        window: crate::android::frames::NativeWindow,
+        /// 窗口的像素尺寸（`surfaceChanged` 给的）。
+        size: (u32, u32),
+        /// points → px 的倍率（Android 的 `density`）。
+        scale: f64,
+    },
+    /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）——`detach_surface`，
+    /// 之后不再出帧，但音频照常泵（`render_tick` 没有 surface 时是安全的：它只跳过绘制）。
+    #[cfg(target_os = "android")]
+    DetachSurface,
 }

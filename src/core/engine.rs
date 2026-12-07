@@ -30,7 +30,7 @@ use actor_lite::{ActorContext, ActorCore, CmdWait, ThreadActor};
 use crossbeam_channel::Receiver;
 
 use erika::presenter::{PresenterConfig, PresenterRuntime};
-use erika::{Player, PlayerConfig, PlayerEvent, RendererBackendPreference};
+use erika::{Player, PlayerEvent};
 mod danmaku;
 mod playback;
 mod render;
@@ -75,8 +75,15 @@ pub(crate) struct ErikaEngine {
     /// Windows 没有"导出一帧"的接口，必须**先 attach 一个 `FlutterTexture` surface**，
     /// erika 才会渲染并发共享纹理快照。尺寸/DPI 变了走 `resize_surface`（只重建 targets），
     /// 不要重新 attach。
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "android"))]
     surface_metrics: Option<(u32, u32, f64)>,
+    /// Android：已经交给引擎的那块窗口地址（**不拥有**，只用来判断"是不是同一个窗口"）。
+    ///
+    /// `Some(x)` 且新来的地址也是 `x`、尺寸没变 → `resize_surface`（只重建 targets）；
+    /// 否则 → 重新 `attach_surface`。地址一定来自一块我们仍持有引用的窗口，
+    /// 所以不会因为对象释放被复用（见 `android/frames.rs`）。
+    #[cfg(target_os = "android")]
+    attached_window: Option<usize>,
     /// 诊断（`NSH_ERIKA_TRACE=1`）：每 60 次出帧一行各阶段耗时，实现在 `trace.rs`。
     // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
     timings_probe: Option<crate::core::trace::TimingsProbe>,
@@ -107,8 +114,10 @@ impl ErikaEngine {
             frame_rate: FrameRate::Auto,
             schedule: Schedule::new(),
             tick_probe: crate::core::trace::RateProbe::from_env("engine tick"),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "android"))]
             surface_metrics: None,
+            #[cfg(target_os = "android")]
+            attached_window: None,
         }
     }
     pub(crate) fn player_clone(&self) -> Player {
@@ -169,6 +178,8 @@ impl ErikaEngine {
     ///
     /// 三步的顺序不能换：`status.error` 必须早于事件，否则"事件说错了、状态还是旧的"。
     fn fail(&mut self, ctx: &ActorContext<Self>, message: String) {
+        #[cfg(target_os = "android")]
+        log::error!("{message}");
         self.error = Some(message.clone());
         self.publish(ctx);
         ctx.send_event(ErikaEvent::Error(message));

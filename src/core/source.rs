@@ -55,7 +55,7 @@ pub enum FrameImage {
     Dmabuf(erika::DmabufFrame),
     /// erika 发布的 D3D11 共享纹理（`windows_flutter_texture_iunknown` 的产物）。
     #[cfg(target_os = "windows")]
-    SharedTexture(crate::windows::frame::SharedTexture),
+    SharedTexture(crate::windows::frames::SharedTexture),
 }
 
 impl FrameImage {
@@ -69,7 +69,7 @@ impl FrameImage {
 
     /// 共享纹理载荷；不是共享纹理时 `None`。
     #[cfg(target_os = "windows")]
-    pub fn as_shared_texture(&self) -> Option<&crate::windows::frame::SharedTexture> {
+    pub fn as_shared_texture(&self) -> Option<&crate::windows::frames::SharedTexture> {
         match self {
             Self::SharedTexture(frame) => Some(frame),
         }
@@ -365,6 +365,30 @@ impl ViewSource {
     #[cfg(target_os = "windows")]
     pub(crate) fn clear_host_waker(&self) {
         self.frames.clear_waker();
+    }
+
+    /// Android：把一块窗口交给引擎（erika 之后自己往上面画）。
+    ///
+    /// 命令面在 [`RenderCmd::AttachSurface`]。**不发 `Wake`**：Android 没有宿主 tick，
+    /// 出帧由引擎自己的节拍（`schedule.frame_due()`）决定。
+    #[cfg(target_os = "android")]
+    pub(crate) fn attach_surface(
+        &self,
+        window: crate::android::frames::NativeWindow,
+        size: (u32, u32),
+        scale: f64,
+    ) {
+        let _ = self.engine.send_cmd(ErikaCmd::Render(RenderCmd::AttachSurface {
+            window,
+            size,
+            scale,
+        }));
+    }
+
+    /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）。
+    #[cfg(target_os = "android")]
+    pub(crate) fn detach_surface(&self) {
+        let _ = self.engine.send_cmd(ErikaCmd::Render(RenderCmd::DetachSurface));
     }
 
     /// 现在有没有画面可画（**零成本、非阻塞**）。
