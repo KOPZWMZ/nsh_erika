@@ -7,18 +7,22 @@
 //! | 宿主给什么 | 交一个 `gtk::Widget` 上去 | 每帧调 `draw(&ID2D1DeviceContext, size)` |
 //! | 一帧从哪来 | erika 导出线性 dma-buf | erika 发布 `MISC_SHARED` 快照 |
 //! | 怎么上屏 | `GdkDmabufTexture` 贴到 `gtk::Picture` | `OpenSharedResource` → `CreateBitmapFromDxgiSurface` → `DrawBitmap` |
-//! | 谁驱动 | GTK frame clock 的 tick 回调 | **本文件的 `draw` 自己续帧**（`ctx.redraw()`）|
+//! | 谁驱动 | GTK frame clock 的 tick（**它要帧**） | **引擎自驱**：本文件只接货 + 呈现 |
 //!
 //! ## 一帧的路径
 //!
 //! ```text
-//! NSH 每帧调 draw(dc, size)
+//! 引擎线程（自驱，按 schedule 的帧节拍）：
+//!  render_tick → 发布 MISC_SHARED 快照 → FrameSlot::wake_host() → ctx.redraw()
+//!                                                                        ↓
+//! NSH 调 draw(dc, size)
 //!  ├ 从 dc 反查 NSH 的 D3D11 device（ID2D1Device2::GetDxgiDevice → GetParent）
-//!  ├ 算物理像素尺寸 + 视频比例的内接矩形 → source.request_frame(..)   ← 要下一帧
+//!  ├ 算物理像素尺寸 + 视频比例的内接矩形 → source.set_canvas(..)  ← 几何是输入，不是请求
 //!  ├ frame_snapshot()：generation 变了才重建（QI → GetSharedHandle → OpenSharedResource
 //!  │                                       → IDXGISurface → CreateBitmapFromDxgiSurface）
-//!  ├ DrawBitmap 到控件中间（letterbox 由我们自己留边）
-//!  └ ctx.redraw()  ← 有新画面才要下一帧，否则停在这里（暂停时不空转）
+//!  └ DrawBitmap 到控件中间（letterbox 由我们自己留边）
+//!
+//! 没有周期性时钟：没人叫就不画，画完就停（暂停 = 零重绘）。
 //! ```
 //!
 //! ## 为什么这么绕
@@ -123,7 +127,7 @@ impl Drop for ErikaView {
 }
 
 impl NativeComponent for ErikaView {
-    /// 每帧被 NSH 调用：要下一帧、把已经到手的那帧画上去。
+    /// NSH 每帧调它把画面画上去：**只取货，不要帧**（出不出帧是引擎自己的事）。
     fn draw(&self, dc: &ID2D1DeviceContext, size: (f32, f32)) {
         let Some(source) = self.source.as_ref() else {
             return;

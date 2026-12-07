@@ -46,7 +46,7 @@
 //! ┌ 内核层 core/ —— 不认识任何 UI 框架，也不认识 gtk / D2D ──────────────┐
 //! │ engine/     ErikaEngine(actor):PresenterRuntime 的唯一 owner          │
 //! │   engine.rs   结构体 + run 循环 + on_cmd 分派 + 状态发布               │
-//! │   render.rs   on_render + pump_frame：Wake / 出帧 / 保活泵            │
+//! │   render.rs   on_render + pump_frame：门禁 / 出帧 / 保活泵            │
 //! │ cmd.rs      命令词汇表:ErikaCmd 五族                                  │
 //! │ player.rs   ErikaPlayer + ErikaStatus                                │
 //! │ listener.rs 三条订阅通道的出口:ErikaStatusListener / …Listener + ErikaEvent │

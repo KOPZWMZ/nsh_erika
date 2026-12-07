@@ -25,9 +25,9 @@
 //! 音频改由音频泵喂。**要不要换别的播放实现由调用者决定** —— 这个库只负责上报。
 //!
 //! 「要不要出帧 / 音频泵」这套策略是跨平台的，分平台的只有两件事：「怎么导出这一帧」，
-//! 以及「没有宿主 tick 时谁来要帧」（Windows 是 `native_view` 自己的 16ms 心跳）。
+//! 以及「**谁让这一次渲发生**」（Linux：宿主 tick 要帧；Windows / Android：引擎自己的节拍）。
 
-// `want_frame` 只有"宿主 tick"平台用（Android 没有宿主 tick，见 `pump_frame`）。
+// `want_frame` 只剩 Linux 用（Windows / Android 的门禁是别的信号，见 `pump_frame`）。
 #[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
 
@@ -131,13 +131,15 @@ impl ErikaEngine {
     }
 
     pub(super) fn pump_frame(&mut self) -> Option<String> {
-        // "要不要出帧"的判据各平台不同：
+        // 门禁 = 「现在有没有人能接这一帧」。三个平台三个事实，语义是同一个：
         //
-        // - Linux / Windows 有宿主 tick（GTK frame clock / 控件自己的 `draw`），它们每帧调
-        //   `request_frame()` 置位 `want_frame`；`swap(false)` = 读并复位，所以一次请求只兑现
-        //   一次出帧。
-        // - Android **没有**宿主 tick：`SurfaceView` 只是一块画布，不会来敲门。所以判据换成
-        //   "窗口挂着没有"，节奏交给 `schedule.frame_due()`（见 `engine.rs::run`）。
+        // - Linux：宿主 tick（GTK frame clock）刚敲过门 —— `swap(false)` 顺便复位，所以
+        //   一次请求只兑现一次出帧。**这是唯一还在"拉取"的平台**。
+        // - Windows：有控件挂着并注册了 waker（推模型：引擎自己决定何时渲，宿主只负责
+        //   接货 + 呈现）。它是**电平**信号，不会因为某一帧没画而掉成 false。
+        // - Android：画布（窗口）挂着 —— erika 直接往 `ANativeWindow` 上画。
+        //
+        // 注意「节奏」不在这里：三个平台一样，都由 `schedule.frame_due()` 决定（见 `run`）。
         #[cfg(target_os = "linux")]
         if !self.request.want_frame.swap(false, Ordering::AcqRel) {
             return None;

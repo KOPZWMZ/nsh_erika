@@ -341,7 +341,10 @@ impl ViewSource {
         (width > 0 && height > 0).then(|| width as f32 / height as f32)
     }
 
-    /// **渲染层每帧调这个**，请求一帧（非阻塞，60Hz 也只会让引擎处理一次）。
+    /// 拉取式宿主**每帧**调这个：更新几何 + 请求一帧（非阻塞，60Hz 也只会让引擎处理一次）。
+    ///
+    /// 只有 Linux（GTK frame clock）和无头自检走这条路。推模型的平台（Windows / Android）
+    /// 不用它：那边几何走 `set_canvas`、触发权在引擎自己（见 `engine/render.rs::pump_frame`）。
     pub fn request_frame(&self, request: FrameRequest) {
         {
             let mut frame = self.request.frame();
@@ -367,10 +370,7 @@ impl ViewSource {
     pub(crate) fn set_host_waker(&self, waker: std::sync::Arc<dyn Fn() + Send + Sync>) {
         self.frames.set_waker(waker);
     }
-    #[cfg(target_os = "windows")]
-    pub(crate) fn can_present(&self) -> bool {
-        self.frames.has_waker()
-    }
+
     pub(crate) fn set_canvas(&self, request: FrameRequest) {
         *self.request.frame() = request;
     }

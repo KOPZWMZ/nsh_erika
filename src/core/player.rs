@@ -59,11 +59,20 @@
 //! 想"片源变了才打开"就把 `open` 挂在片源信号的变化上 ——
 //! **别把 `open` 直接写在每次都会重跑的地方**(等于反复重开)。
 //!
-//! # 出帧:按需,不自驱
+//! # 出帧:谁驱动
 //!
-//! 渲染层每帧调 [`ViewSource::request_frame`](crate::video::ViewSource::request_frame)。
-//! **没有请求就不出帧** —— 不导出、不 capture、不建纹理,窗口被限频时不会空转烧 GPU,
-//! 也不会和 UI 抢同一个队列到抖动。
+//! 出帧的**节拍**永远在引擎里(`core/schedule.rs` 的 `Schedule::frame`:按 `FrameRate`
+//! 跟源 / 固定 30 / 固定 60)。分平台的只有「**谁让这一次渲发生**」:
+//!
+//! | 平台 | 门禁 | 谁触发 |
+//! |---|---|---|
+//! | Linux | `want_frame`(宿主刚敲过门) | GTK frame clock 每帧调 [`ViewSource::request_frame`](crate::video::ViewSource::request_frame) |
+//! | Windows | 帧槽上有 waker(有控件接货) | **引擎自己**;控件只在"命令改了画面"时补一次 |
+//! | Android | 窗口挂着 | **引擎自己**(erika 直接往 `ANativeWindow` 上画) |
+//!
+//! 也就是:Linux 是**拉取式**(没人要就不渲,窗口被 GSK 限频时自然不烧 GPU);
+//! Windows / Android 是**推模型**(引擎按自己的节拍出,宿主只负责呈现)。
+//! 两边都不为空转买单,只是"离开"的方式不同。
 //!
 //! ⚠️ 但 `export_frame_dmabuf` / `render_tick` 同时是**音频消费泵**,所以"没人要帧"不能
 //! 等于"完全不动":引擎会在连续 60ms 没有渲染时调一次 `render_tick` 泵音频
