@@ -59,27 +59,25 @@
 //! 想"片源变了才打开"就把 `open` 挂在片源信号的变化上 ——
 //! **别把 `open` 直接写在每次都会重跑的地方**(等于反复重开)。
 //!
-//! # 出帧:谁驱动
+//! # 出帧:引擎自驱
 //!
-//! 出帧的**节拍**永远在引擎里(`core/schedule.rs` 的 `Schedule::frame`:按 `FrameRate`
-//! 跟源 / 固定 30 / 固定 60)。分平台的只有「**谁让这一次渲发生**」:
+//! 出帧的**节拍**和**触发**都在引擎里(`core/schedule.rs` 的 `Schedule::frame`:按
+//! `FrameRate` 跟源 / 固定 30 / 固定 60)。宿主不参与"要不要渲"这个决定:
 //!
-//! | 平台 | 门禁 | 谁触发 |
+//! | 平台 | 门禁 | 宿主做的事 |
 //! |---|---|---|
-//! | Linux | `want_frame`(宿主刚敲过门) | GTK frame clock 每帧调 [`ViewSource::request_frame`](crate::video::ViewSource::request_frame) |
-//! | Windows | 帧槽上有 waker(有控件接货) | **引擎自己**;控件只在"命令改了画面"时补一次 |
-//! | Android | 窗口挂着 | **引擎自己**(erika 直接往 `ANativeWindow` 上画) |
+//! | Linux | 无(总是渲) | GTK tick 每 vsync 从帧槽取最新一帧 |
+//! | Windows | 帧槽上有 waker(有控件接货) | 引擎 publish 后 `redraw()` → `draw` 取货 |
+//! | Android | 窗口挂着 | 什么都不做(erika 直接画进 `ANativeWindow`) |
 //!
-//! 也就是:Linux 是**拉取式**(没人要就不渲,窗口被 GSK 限频时自然不烧 GPU);
-//! Windows / Android 是**推模型**(引擎按自己的节拍出,宿主只负责呈现)。
-//! 两边都不为空转买单,只是"离开"的方式不同。
+//! **没有人"要帧"**:`ViewSource` 上唯一的写入口是 [`set_canvas`](crate::video::ViewSource::set_canvas)
+//! (告诉引擎画布多大),读入口是 `frame_snapshot()`(取货)。
 //!
-//! ⚠️ 但 `export_frame_dmabuf` / `render_tick` 同时是**音频消费泵**,所以"没人要帧"不能
-//! 等于"完全不动":引擎会在连续 60ms 没有渲染时调一次 `render_tick` 泵音频
-//! (只泵音频/时钟,不发帧)。窗口被 GSK 限频到 1–2Hz 时就是靠它不断音 ——
-//! 少了它,听感是"隔一会儿卡一下"。
+//! ⚠️ `export_frame_dmabuf` / `render_tick` 同时是**音频消费泵** —— 所以"帧节拍"就是
+//! "音频节拍",没有独立的音频节拍了。也因此:帧节拍被门禁挡住的平台(Windows 没控件 /
+//! Android 没窗口)会**同时**没有画面和声音。
 //!
-//! **别**把这个保活换成上游的 `audio_only_tick()`:它会挂起视频解码,恢复时是一次真
+//! **别**改用上游的 `audio_only_tick()`:它会挂起视频解码,恢复时是一次真
 //! seek + flush 音频环,窗口可见性一抖就是连续爆音(dev_doc §7 有完整的日志链)。
 
 use crate::core::cmd::{ErikaCmd, PlaybackCmd, SettingsCmd, SubtitleCmd};

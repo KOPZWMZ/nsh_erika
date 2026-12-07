@@ -8,7 +8,7 @@
 //! | `playback.rs` | `open` / `stop` / `play` / `pause` / `seek` |
 //! | `settings.rs` | 音量 / 倍速 / 音轨 / 字幕轨 |
 //! | `danmaku.rs` | 弹幕开关 / 加轨 / 样式读改写 / 清空 |
-//! | `render.rs` | 出帧握手(`Wake`)+ 出帧 / 没人要帧时的音频泵 |
+//! | `render.rs` | 出帧（门禁 / 三平台的导出分支）|
 //!
 //! 同一个 `impl ErikaEngine` 拆在多个文件里(Rust 允许,只要模块路径一致):
 //! **字段只有这一处声明**,子模块是 `engine` 的后代,按模块可见性可以直接读写。
@@ -87,12 +87,7 @@ pub(crate) struct ErikaEngine {
     timings_probe: Option<crate::core::trace::TimingsProbe>,
 
     /// 源出帧速率的统计窗口：`(窗口起点, 窗口起点时的解码帧数)`。
-    ///
-    /// ⚠️ 必须是**固定时间窗口**，不能拿"两次观测之间的增量"：
-    /// 观测时刻由宿主拉取节奏决定，拉得慢时一次跨过 1 帧却已经过了 50ms，
-    /// 会算成"每帧 50ms"，然后越推越慢（2026-12-02 实测：自锁在 20fps / 全部 3v）。
-    /// 用 Δ帧数/Δt 在 500ms 窗口上统计，采样时刻就不影响结果。
-    source_window: Option<(std::time::Instant, u64)>,
+    source_interval: Option<Duration>,
 }
 impl ErikaEngine {
     pub(crate) fn new(frames: Arc<FrameSlot>, canvas: Canvas) -> Self {
@@ -106,7 +101,7 @@ impl ErikaEngine {
             player_events,
             video_unavailable: false,
             timings_probe: crate::core::trace::TimingsProbe::from_env(),
-            source_window: None,
+            source_interval: None,
             last_rendered: false,
             frame_rate: FrameRate::Auto,
             schedule: Schedule::new(),
@@ -121,14 +116,14 @@ impl ErikaEngine {
         self.presenter.player().clone()
     }
 
-    /// 控制面:执行一条命令,返回"本轮要不要出帧"。
+    /// 控制面:执行一条命令。
     ///
-    /// 只有 [`RenderCmd::Wake`](crate::cmd::RenderCmd::Wake) 是 `true`。渲染家族**不在这里**
-    /// 顺手发布状态 —— `Wake` 每帧都来,发布是白烧;其余各族处理完立刻发布一次。
+    /// 最后的返回值是**历史遗留**（拉取模型用它表示"这一轮该出帧"），现在没有任何调用方
+    /// 使用它；出帧由 `run` 里的 `schedule.frame_due()` 决定。留着只是为了少改一处签名。
     fn on_cmd(&mut self, cmd: ErikaCmd, ctx: &ActorContext<Self>) -> bool {
         match cmd {
             #[cfg(target_os = "android")]
-            ErikaCmd::Canvas(c) => return self.on_render(c, ctx), // Wake → true
+            ErikaCmd::Canvas(c) => return self.on_render(c, ctx),
             ErikaCmd::Playback(c) => self.on_playback(c, ctx),
             ErikaCmd::Settings(c) => self.on_settings(c, ctx),
             ErikaCmd::Danmaku(c) => self.on_danmaku(c, ctx),
@@ -238,7 +233,8 @@ impl ErikaEngine {
         // 尺寸自愈：只在"还不知道"时才查一次 `tracks()`（一次 Vec 分配）。
         // `open` 时通常已经写上了；万一那时轨道还没 probe 完，这里补上。
         if self.frames.video_size().is_none() {
-            self.frames.set_video_size(video_size_of(&self.presenter));
+            self.frames
+                .set_video_size(video_info_of(&self.presenter).size);
         }
         ctx.update_state(self.current_status());
         // 进度必须在这里补一次:pause / seek / rate / open 都会换时钟基准,
@@ -271,7 +267,17 @@ impl ErikaEngine {
                 Ok(PlayerEvent::BufferingChanged(buffering)) => {
                     ctx.send_event(ErikaEvent::Buffering(buffering))
                 }
-                Ok(PlayerEvent::TracksChanged(_)) => ctx.send_event(ErikaEvent::TracksChanged), // 不带 Vec
+                Ok(PlayerEvent::TracksChanged(_)) => {
+                    ctx.send_event(ErikaEvent::TracksChanged);
+                    // 轨道可能是晚到的（或换轨）：补一次容器信息
+                    let info = video_info_of(&self.presenter);
+                    if self.frames.video_size().is_none() {
+                        self.frames.set_video_size(info.size)
+                    }
+                    if self.source_interval.is_none() {
+                        self.source_interval = info.interval
+                    }
+                } // 不带 Vec
                 Ok(PlayerEvent::TrackSelectionChanged(selection)) => {
                     ctx.send_event(ErikaEvent::TrackSelectionChanged(selection))
                 }
@@ -311,13 +317,7 @@ impl ThreadActor for ErikaEngine {
                 _ => break,                    // CmdWait 是 non_exhaustive，留个兜底
             };
             let playing = self.presenter.is_playing() && self.presenter.player().has_open_media();
-            // 出帧节流的周期按**设置**算（`Auto` 跟源，30/60 固定）。源帧率估计每 500ms
-            // 更新一次，这里每轮比一次；变了才改（`set_every` 保留相位，不会挤出一串到点）。
-            let source_interval = {
-                let micros = self.frames.source_frame_micros();
-                (micros > 0).then(|| Duration::from_micros(micros))
-            };
-            let interval = frame_interval(self.frame_rate, source_interval);
+            let interval = frame_interval(self.frame_rate, self.source_interval);
             if interval != self.schedule.frame.every() {
                 self.schedule.frame.set_every(interval);
             }
@@ -357,12 +357,33 @@ fn new_presenter() -> Result<PresenterRuntime, String> {
         .map_err(|error| format!("PresenterRuntime 创建失败: {error}"))
 }
 
-/// 视频轨的原始尺寸。没有视频轨 / 还没 probe 完就是 `None`。
-fn video_size_of(presenter: &PresenterRuntime) -> Option<(u32, u32)> {
-    presenter
-        .player()
-        .tracks()
-        .into_iter()
-        .find(|track| track.kind == erika::TrackKind::Video && track.width > 0)
-        .map(|track| (track.width, track.height))
+fn video_info_of(presenter: &PresenterRuntime) -> VideoInfo {
+    const MIN_FPS: f64 = 1.0;
+    const MAX_FPS: f64 = 240.0;
+
+    let tracks = presenter.player().tracks();
+    let has_video = tracks.iter().any(|t| t.kind == erika::TrackKind::Video);
+    let video = tracks
+        .iter()
+        .find(|t| t.kind == erika::TrackKind::Video && t.width > 0);
+
+    let interval = video
+        .and_then(|t| t.frame_rate.as_ref())
+        .map(|rate| rate.frames_per_second()) // erika::FrameRate
+        .filter(|fps| fps.is_finite() && (MIN_FPS..=MAX_FPS).contains(fps))
+        .map(|fps| Duration::from_secs_f64(1.0 / fps));
+
+    VideoInfo {
+        size: video.map(|t| (t.width, t.height)),
+        interval,
+        has_video,
+    }
+}
+/// 容器声明的视频信息。`open()` 和 `TracksChanged` 各探一次，别每轮调（`tracks()` 会 clone 一个 Vec）。
+struct VideoInfo {
+    size: Option<(u32, u32)>,
+    /// 容器声明的帧间隔。越界/缺失 = `None`（不猜）。
+    interval: Option<Duration>,
+    /// 有没有视频轨 —— 决定"纯音频"要不要退到慢节拍。
+    has_video: bool,
 }

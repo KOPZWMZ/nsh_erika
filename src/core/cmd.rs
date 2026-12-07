@@ -27,7 +27,7 @@
 //! | [`PlaybackCmd`] | 在不在播 / 播哪一段 | presenter(音频 cork/flush、清视觉、bump 代号) |
 //! | [`SettingsCmd`] | 在播**但换个参数** | presenter(音量在 `audio_output` 上;变速要 time-stretch) |
 //! | [`DanmakuCmd`] | 弹幕轨与样式 | presenter(弹幕整块只在 presenter 上) |
-//! | [`RenderCmd`] | 出不出帧 | 引擎自己(`presenter` + 帧槽) |
+//! | [`CanvasCmd`] | 挂上 / 摘下画布（**只有 Android**） | 引擎自己(`presenter` + 帧槽) |
 //! | [`ErikaCmd::Call`] | 以上都不是 | 见下面的警告 |
 
 use std::time::Duration;
@@ -170,15 +170,13 @@ pub(crate) enum SubtitleCmd {
     Delay(i64),
 }
 
-/// 渲染握手。
+/// 画布挂载（**只有 Android 有**）。
 ///
-/// Linux / Windows 只有 `Wake` 一条：宿主(GTK 控件 / D2D 控件)不提供别的信号 ——
-/// 它不持有 GPU 设备，也没有"窗口可见性"事件可转。没人要帧时引擎按 60ms 的音频节拍
-/// 自己泵（见 `engine/render.rs`），所以没有"遮挡 / 不可见 / 暂停出帧"之类的命令。
+/// 其它两个平台的宿主给的是"一块能画的地方"（GTK widget / D2D 上下文），出帧完全由
+/// 引擎自己的节拍驱动，没有任何握手命令 —— 所以这一族只存在于 Android。
 ///
-/// **Android 多两条**：那边宿主给的不是"要帧"而是"一块画布"——erika 自己建 swapchain
-/// 直接往 `ANativeWindow` 上画（见 `android/frames.rs`）。所以命令面变成
-/// "挂上 / 摘下这块窗口"，出帧由引擎自己的节拍决定（Android 没有宿主 tick）。
+/// 那边宿主给的**不是"要帧"而是"一块画布"**：erika 自己建 swapchain 直接往
+/// `ANativeWindow` 上画（见 `android/frames.rs`）。所以命令面变成"挂上 / 摘下这块窗口"。
 #[cfg(target_os = "android")]
 pub(crate) enum CanvasCmd {
     /// Android：把一块窗口交给引擎（erika 从此直接往上画）。

@@ -61,7 +61,7 @@ use std::{
 use std::time::Instant;
 
 use crate::core::source::export_size;
-use crate::core::source::{FrameImage, FrameRequest, ViewSource};
+use crate::core::source::{CanvasSize, FrameImage, ViewSource};
 
 /// 注册用的工厂。
 pub(crate) fn factory() -> ComponentFactory {
@@ -149,7 +149,7 @@ impl NativeComponent for ErikaView {
         let aspect = source.video_aspect();
         let export = export_size(aspect, width, height);
 
-        source.set_canvas(FrameRequest { export, scale });
+        source.set_canvas(CanvasSize { export, scale });
 
         // 取帧：代号变了（或者换了 dc = 设备重置过）才重建位图 —— 建一次要 QI +
         // OpenSharedResource，不能每帧做。

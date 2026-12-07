@@ -6,8 +6,8 @@
 //! | 页面 | 建引擎的是 | 有控制条吗 | 验证什么 |
 //! |---|---|---|---|
 //! | ① 生命周期 | `ErikaPlayer::new()`（页面建） | ❌ 只有「返回」 | **进出页面 = 建/销引擎**（首页有线程数读数） |
-//! | ② 外部句柄 | 同上 | ✅ 句柄方法 | 全能力控制：播放/seek/音量/静音/停止 + 进度与事件订阅 |
-//! | ③ 内部自建 | `erika_video().src(uri)`（组件建） | ✅ 只走 props | 纯声明式：`playing` / `volume` / `muted` / `rate` 控制 + `on_progress` / `on_ended` 读回 + `command` 做 seek |
+//! | ② 外部句柄 | 同上 | ✅ 句柄方法 | 全能力控制：播放/seek/音量/静音/**帧率**/停止 + 进度与事件订阅 |
+//! | ③ 内部自建 | `erika_video().src(uri)`（组件建） | ✅ 只走 props | 纯声明式：`playing` / `volume` / `muted` / `rate` / `frame_rate` 控制 + `on_progress` / `on_ended` 读回 + `command` 做 seek |
 //!
 //! 三个页面都是**独立组件**，所以「进入 = 建实例」「返回 = 实例销毁」。引擎的生死：
 //!
@@ -22,11 +22,19 @@
 //! TEST_DANMAKU=off TEST_VIDEO=/path/to/video.mkv nsh run   # 不挂弹幕
 //! ```
 //!
+//! 输出帧率：②③ 的控制条上都有个按钮，点一下循环 `Auto → 30 → 60`；
+//! 初始档位也可以用环境变量给（② 走句柄 `set_frame_rate`，③ 走 prop）：
+//!
+//! ```sh
+//! NSH_ERIKA_FRAME_RATE=auto nsh run    # 跟容器声明的帧率（24fps 的片子就 24）
+//! NSH_ERIKA_FRAME_RATE=60   nsh run    # 固定 60（不设时的默认）
+//! ```
+//!
 //! 弹幕两条路，默认第一条（引擎合成），用环境变量切到第二条做对照：
 //!
 //! ```sh
 //! # ① 引擎合成：presenter 把弹幕画进视频帧，M1 目标路径
-//! NSH_ERIKA_FRAME_RATE=60 TEST_VIDEO=... TEST_DANMAKU=... cargo run --release
+//! TEST_VIDEO=... TEST_DANMAKU=... cargo run --release
 //!
 //! # ② 兄弟 Canvas：独立布局 worker + NSH Canvas，旧路径
 //! NSH_ERIKA_DANMAKU_MODE=canvas TEST_VIDEO=... TEST_DANMAKU=... cargo run --release
@@ -387,9 +395,10 @@ pub fn ExternalPage() -> impl IntoElement {
                 .child(bar().child(tap(|| "← 返回".to_string(), back)));
         }
     };
-    let frame_rate = test_frame_rate();
-    player.set_frame_rate(frame_rate);
-    eprintln!("[demo] 输出帧率 = {frame_rate}");
+    // 输出帧率：Auto → 30 → 60 → Auto 循环。初始值可以被 `NSH_ERIKA_FRAME_RATE` 覆盖（方便 A/B）。
+    let frame_rate = signal(test_frame_rate());
+    player.set_frame_rate(frame_rate.get());
+    eprintln!("[demo] 输出帧率 = {}", frame_rate.get());
     eprintln!("[demo] ExternalPage 挂载：{}", Snapshot::now().line());
     cleanup(move || eprintln!("[demo] ExternalPage 卸载：引擎应该开始销毁"));
 
@@ -538,6 +547,23 @@ pub fn ExternalPage() -> impl IntoElement {
             muted.set(next);
         }
     };
+    // 输出帧率：Auto → 30 → 60 → Auto。和 ③ 一样的循环，只是这边走**句柄方法**
+    // （`set_frame_rate` 进命令队列、引擎下一次重算周期时生效）。
+    // 信号当"当前档位"的基准，避免读引擎状态时的滞后 —— 和音量那组同一个套路。
+    let cycle_frame_rate = {
+        let player = player.clone();
+        let frame_rate = frame_rate;
+        move || {
+            let next = match frame_rate.get() {
+                FrameRate::Auto => FrameRate::Fps30,
+                FrameRate::Fps30 => FrameRate::Fps60,
+                FrameRate::Fps60 => FrameRate::Auto,
+            };
+            player.set_frame_rate(next);
+            frame_rate.set(next);
+            eprintln!("[demo] 输出帧率 → {next}");
+        }
+    };
 
     // 画面容器的尺寸（`on_layout` 给），配合视频宽高比算内接矩形。
     let stage_size = signal(Size::<Points>::default());
@@ -621,6 +647,10 @@ pub fn ExternalPage() -> impl IntoElement {
                     .to_string()
                 },
                 mute,
+            ))
+            .child(tap(
+                move || format!("帧率 {}", frame_rate.get()),
+                cycle_frame_rate,
             ))
             .child(tap(|| "停止".to_string(), stop))
             .child(tap(|| "← 返回（销毁引擎）".to_string(), back))
@@ -822,10 +852,10 @@ fn test_danmaku() -> String {
         .unwrap_or_else(|_| "http://192.168.110.22:8765/danmaku.json".to_string())
 }
 
-/// 输出帧率：`NSH_ERIKA_FRAME_RATE=auto|30|60`，默认 `auto`（跟视频源）。
+/// 输出帧率：`NSH_ERIKA_FRAME_RATE=auto|30|60`，**不设时是 Auto**（跟源那条路要靠它显式打开）。
 fn test_frame_rate() -> nsh_erika::FrameRate {
     let Ok(value) = std::env::var("NSH_ERIKA_FRAME_RATE") else {
-        return nsh_erika::FrameRate::Fps60;
+        return nsh_erika::FrameRate::default();
     };
     match value.parse() {
         Ok(rate) => rate,

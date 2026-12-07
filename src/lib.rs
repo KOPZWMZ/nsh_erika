@@ -46,7 +46,7 @@
 //! ┌ 内核层 core/ —— 不认识任何 UI 框架，也不认识 gtk / D2D ──────────────┐
 //! │ engine/     ErikaEngine(actor):PresenterRuntime 的唯一 owner          │
 //! │   engine.rs   结构体 + run 循环 + on_cmd 分派 + 状态发布               │
-//! │   render.rs   on_render + pump_frame：门禁 / 出帧 / 保活泵            │
+//! │   render.rs   出帧：门禁 + 三平台的导出分支(Android 才有 on_render)    │
 //! │ cmd.rs      命令词汇表:ErikaCmd 五族                                  │
 //! │ player.rs   ErikaPlayer + ErikaStatus                                │
 //! │ listener.rs 三条订阅通道的出口:ErikaStatusListener / …Listener + ErikaEvent │
@@ -138,7 +138,7 @@
 //! | macOS | 未做 | — | `compile_error!` 在编译期挡住 |
 //!
 //! 帧载荷抽象成 `FrameImage`（各平台一份变体：Linux 的 `Dmabuf`、Windows 的 `SharedTexture`）；
-//! 帧槽与 `pump_frame` 里"要不要出帧 / 保活泵"的策略是平台无关的，分平台的只有两处：
+//! 帧槽与 `pump_frame` 里"什么时候渲、渲出来怎么发布"的策略是平台无关的，分平台的只有两处：
 //! **怎么导出这一帧**、**怎么把它画到宿主上**。
 //!
 //! 分平台的点就这几处（`TODO(platform)` 已经清干净了）：
@@ -275,7 +275,7 @@ pub mod events {
 pub mod video {
     pub use crate::core::source::{CanvasSize, FrameImage, ViewSource};
     #[cfg(target_os = "windows")]
-    pub use crate::windows::frames::SharedTexture;
+    pub use crate::windows::frame::SharedTexture;
     #[cfg(target_os = "linux")]
     pub use ::erika::DmabufFrame;
 }

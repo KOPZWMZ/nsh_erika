@@ -12,7 +12,8 @@ use erika::presenter::PresenterRuntime;
 
 use super::ErikaEngine;
 use crate::core::cmd::PlaybackCmd;
-use crate::core::engine::video_size_of;
+use crate::core::engine::video_info_of;
+use crate::core::schedule::SLOWEST;
 
 impl ErikaEngine {
     /// 生命周期 / 传输命令的总入口。
@@ -39,6 +40,7 @@ impl ErikaEngine {
         // **不动 `video_unavailable`**：那是机器能力（驱动缺扩展 / GSK 接不了 dma-buf），
         // 换片不会让它变好；清了只会让它再失败一次。
         self.error = None;
+        self.source_interval = None;
         self.publish(ctx);
 
         match self.presenter.open(req) {
@@ -60,7 +62,11 @@ impl ErikaEngine {
                 // 视频尺寸：`open` 是同步 probe，这时轨道已经有了。写给控件算内接矩形 ——
                 // 漏了这一步 `export_size` 会退回整块画布（5 倍像素）。
                 // （`publish` 里还有一层兜底：尺寸仍是"不知道"时会再查一次。）
-                self.frames.set_video_size(video_size_of(&self.presenter));
+                let info = video_info_of(&self.presenter);
+                self.frames.set_video_size(info.size);
+                self.source_interval = info.interval.or(
+                    if info.has_video { None } else { Some(SLOWEST) }, // 纯音频：别按 60Hz 空跑
+                );
             }
             Err(e) => {
                 // 锁外阻塞
@@ -122,7 +128,8 @@ impl ErikaEngine {
         if !self.presenter.player().has_open_media() {
             return;
         }
-        // 画面作废 + 复位请求旗标，否则 stop 之后第一条 Wake 可能把旧帧又推出去
+        // 画面作废（代号 +1 → 控件下一拍把纹理撤掉）；不这么做，"停止"之后
+        // 屏幕上会一直停着最后一帧。
         self.frames.clear();
         self.control(ctx, "stop", PresenterRuntime::stop);
     }

@@ -21,13 +21,13 @@
 //! ```
 //!
 //! - `engine tick` 在、`tick` 不出现 → 宿主那份 tick 停了（Linux：GTK frame clock；Windows：NSH 不再重绘）；
-//! - `render=false has_media=true` → 控件没在要帧（最小化 / 被盖住 / GSK 限频），
-//!   引擎只跑保活泵（每 50ms 一次 `render_tick`）：画面停、声音继续，这是预期行为；
+//! - `render=false has_media=true` → 门禁挡住了：Windows 没有控件接货 / Android 没有窗口 /
+//!   本机出帧路径已经被 latch 成不可用。**画面和声音会一起停**（帧节拍同时是音频泵）；
 //! - 两个都在但 `frames < tick` → 引擎出帧跟不上，看 `耗时 …` 那行（[`TimingsProbe`]）。
 //!
 //! 另外还有几条**只为确认"有没有出画"**的一次性日志，不是探针（见各自的注释）：
-//! `第一帧 dma-buf …`（`frames.rs`）、`erika.video: tick …`（每 120 tick 一行）、
-//! 保活泵失败的一次性 WARN。导入 / 导出失败则会写进 `status().error`，不只打日志。
+//! `第一帧 dma-buf …`（`frames.rs`）、`erika.video: tick …`（每 120 tick 一行）。
+//! 导入 / 导出失败则会写进 `status().error`，不只打日志。
 
 // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：本文件全部是临时诊断（`NSH_ERIKA_TRACE=1` 才跑），
 // 收尾时连同 `core/timings.rs` 和三个调用点（engine / engine/render / linux/frames）一起删。
