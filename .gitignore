@@ -1,5 +1,6 @@
 /target
 /.cargo
 /.vendor
+/.vscode
 /dev_doc
 .env*

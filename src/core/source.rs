@@ -33,9 +33,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use actor_lite::ActorHandle;
 
-use crate::core::cmd::{ErikaCmd, RenderCmd};
+use crate::core::cmd::ErikaCmd;
 use crate::core::engine::ErikaEngine;
-
 /// 一帧的画面载荷：各平台一份变体。
 ///
 /// 帧槽的读写口（`publish` / `current` / `frame_snapshot` / `has_frame`）在任何平台都是
@@ -124,21 +123,59 @@ pub(crate) struct FrameSlot {
     /// Linux 不需要：GTK frame clock 每帧自己敲门，控件按 tick 拉就行。
     /// Windows 的 `draw` 是**按需重绘**的，没有 frame clock —— 控件自己续帧只能二选一：
     /// 空转（实测把整窗重绘推到 4400/s）或者断链。所以"发布了新帧"必须由**发布方**推给宿主。
+    #[cfg(target_os = "windows")]
     waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// 视频原始尺寸 `(w << 32) | h`；0 = 还不知道。引擎写、控件每帧读。
     ///
     /// 放这里而不是 `ErikaStatus`：它是**帧的元信息**，控件每帧都要，而状态通道的语义是
     /// "变了才发"。一次写 + 每帧原子读，比每帧填结构体再判等便宜得多。
     video_size: AtomicU64,
-    /// 源的出帧间隔（微秒，0 = 还不知道）。
-    ///
-    /// 引擎按**解码器**的实际出帧算出来（`stats().decoded_video_frames` 的相邻增量），
-    /// 因此**与宿主拉多快无关**。控件用它决定拉取节奏：
-    /// 24fps 的片子就该 24 次/秒去要帧，而不是 60。
-    ///
-    /// 为什么不从"换帧间隔"推：那个节奏是宿主自己拉出来的，会自锁
-    /// （2026-12-02 实测锁死在 3v=50ms，24fps 被采成 20fps）。
-    source_frame_micros: AtomicU64,
+    /// 上游累计的解码帧数（镜像 `PresenterStats::decoded_video_frames`）。
+    decoded: AtomicU64,
+    /// 上游累计的**交付**帧数（镜像 `PresenterStats::rendered_video_frames`）。
+    rendered: AtomicU64,
+}
+
+/// 引擎侧的帧计数器快照（**单调递增，不清零**）。
+///
+/// 两个数都是**镜像上游的累计值**，但口径不同 —— 这是最容易看错的地方：
+///
+/// | 字段 | 上游数的是什么 | 24fps 源 + `FrameRate::Fps60` |
+/// |---|---|---|
+/// | `rendered` | 每一拍**真的画了一张图**（重复渲同一帧也算） | ≈ 60/s |
+/// | `decoded` | **真的解出了几帧新内容** | ≈ 24/s |
+///
+/// 也就是说 `rendered` ≈ 节拍数（`Fps60` 就是 60），`decoded` 才是"视频真正的帧率"。
+/// 两个速率的比值 = 同一帧被重复呈现了几遍（60/24 = 2.5 遍），
+/// 而 `decoded - rendered` 反过来才是"解出来了没画出去"（背压 / 跟不上）。
+///
+/// 三平台都有值，包括 Android —— 那边 erika 直画窗口、我们拿不到帧载荷，但上游照样会数。
+///
+/// 用法：**调用方自己存上一次的值做差分**，没有"每秒清零"这种入口 ——
+/// 读者去写生产者的计数器必然丢计数。
+///
+/// ```ignore
+/// let mut last: Option<(FrameCounters, Instant)> = None;
+/// // 每秒一次：
+/// let now = Instant::now();
+/// let cur = source.frame_counters();
+/// if let Some((prev, at)) = last {
+///     let dt = now.duration_since(at).as_secs_f64();
+///     let out = cur.rendered.saturating_sub(prev.rendered) as f64 / dt;
+///     let dec = cur.decoded.saturating_sub(prev.decoded) as f64 / dt;
+///     eprintln!("render {out:.1}/s  decode {dec:.1}/s");
+/// }
+/// last = Some((cur, now));
+/// ```
+///
+/// ⚠️ 两个字段是分别读的，中间可能被引擎写一次 —— 并发下它们可能差一帧，
+/// 对"算个速率/看个倍率"没有影响，所以故意不为此加锁。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameCounters {
+    /// **解出**的帧数（上游累计）：只有真的解出新内容才 +1。
+    pub decoded: u64,
+    /// **呈现**次数（上游累计）：每一拍真的画了一张图就 +1，重复渲同一帧也算。
+    pub rendered: u64,
 }
 
 impl FrameSlot {
@@ -146,21 +183,23 @@ impl FrameSlot {
         Self {
             texture: Mutex::new(None),
             generation: AtomicU64::new(0),
+            #[cfg(target_os = "windows")]
             waker: Mutex::new(None),
             video_size: AtomicU64::new(0),
-            source_frame_micros: AtomicU64::new(0),
+            decoded: AtomicU64::new(0),
+            rendered: AtomicU64::new(0),
         }
     }
 
-    /// 引擎侧：记下视频原始尺寸（`None` = 没有视频轨 / 还不知道）。
-    /// 当前源帧间隔（微秒，0 = 还不知道）。
-    pub(crate) fn source_frame_micros(&self) -> u64 {
-        self.source_frame_micros.load(Ordering::Relaxed)
+    pub(crate) fn get_counters(&self) -> FrameCounters {
+        FrameCounters {
+            decoded: self.decoded.load(Ordering::Relaxed), // ← 拷的是 u64
+            rendered: self.rendered.load(Ordering::Relaxed),
+        }
     }
-
-    /// 写源帧间隔（微秒）。引擎线程写，控件每帧读。
-    pub(crate) fn set_source_frame_micros(&self, micros: u64) {
-        self.source_frame_micros.store(micros, Ordering::Relaxed);
+    pub(crate) fn set_counters(&self, decoded: u64, rendered: u64) {
+        self.decoded.store(decoded, Ordering::Relaxed); // ← 幂等镜像
+        self.rendered.store(rendered, Ordering::Relaxed);
     }
 
     pub(crate) fn set_video_size(&self, size: Option<(u32, u32)>) {
@@ -181,6 +220,7 @@ impl FrameSlot {
             *g = Some(frame);
             self.generation.fetch_add(1, Ordering::Release);
         }
+        #[cfg(target_os = "windows")]
         self.wake_host();
     }
 
@@ -192,6 +232,7 @@ impl FrameSlot {
             self.generation.fetch_add(1, Ordering::Release);
         }
         // 画面被作废了（open / stop）：也认宿主重绘一次，把上一张撤掉。
+        #[cfg(target_os = "windows")]
         self.wake_host();
     }
 
@@ -199,6 +240,13 @@ impl FrameSlot {
     #[cfg(target_os = "windows")]
     pub(crate) fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
         *self.waker.lock().unwrap_or_else(|p| p.into_inner()) = Some(waker);
+    }
+    #[cfg(target_os = "windows")]
+    pub(crate) fn has_waker(&self) -> bool {
+        self.waker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
     }
 
     /// 摘掉叫醒回调（控件卸载时）。不摘的话回调会一直攥着宿主的 `ComponentContext`，
@@ -212,6 +260,7 @@ impl FrameSlot {
     ///
     /// 这个方法**两平台都编译**：`publish` / `clear` 都会调它，没插头时是个空操作
     /// （Linux 永远没插头 —— `set_waker` 那对方法是 Windows 专属的）。
+    #[cfg(target_os = "windows")]
     fn wake_host(&self) {
         let waker = self.waker.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(waker) = waker {
@@ -241,14 +290,14 @@ impl FrameSlot {
 /// `component.rs::export_size`）。有 letterbox 时两者不同：竖版控件里放 16:9 的片子，
 /// 导出尺寸比画布小一半以上。`ContentFit::Contain` 负责把这张图摆回画布中间。
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FrameRequest {
+pub struct CanvasSize {
     /// 引擎出帧尺寸（画布内接视频比例后的尺寸）。
     pub export: (u32, u32),
     /// DPI 缩放：物理像素 / 逻辑像素。
     pub scale: f64,
 }
 
-impl Default for FrameRequest {
+impl Default for CanvasSize {
     fn default() -> Self {
         Self {
             export: (0, 0),
@@ -258,31 +307,30 @@ impl Default for FrameRequest {
 }
 
 /// 渲染层 → 引擎 的请求。**不含 uri**——那是句柄自己的去重缓存。
-pub(crate) struct Request {
-    /// "有人要画面"的旗标。60Hz 只换位，用原子；引擎 `swap(false)` 读并复位。
-    pub(crate) want_frame: AtomicBool,
+#[derive(Clone)]
+pub(crate) struct Canvas {
     /// 画布 + 导出尺寸 + DPI。低频，用锁。
-    pub(crate) frame: Mutex<FrameRequest>,
+    pub(crate) size: Arc<Mutex<CanvasSize>>,
 }
 
-impl Request {
+impl Canvas {
     pub(crate) fn new() -> Self {
         Self {
-            want_frame: AtomicBool::new(false),
-            frame: Mutex::new(FrameRequest::default()),
+            size: Arc::new(Mutex::new(CanvasSize::default())),
         }
     }
 
-    pub(crate) fn frame(&self) -> MutexGuard<'_, FrameRequest> {
-        self.frame.lock().unwrap_or_else(|p| p.into_inner())
+    pub(crate) fn size(&self) -> MutexGuard<'_, CanvasSize> {
+        self.size.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
-/// 一个会话的**视图侧**：帧槽 + 出帧请求 + 命令通道。
+/// 一个会话的**视图侧**：帧槽 + 画布几何 + 命令通道。
 ///
-/// 平台控件（Linux `FrameBinder` / Windows `draw`）只认它：每帧
-/// [`request_frame`](Self::request_frame) + [`frame_snapshot`](Self::frame_snapshot)，
-/// 靠 `is_alive()` 判断引擎还在不在。
+/// 平台控件（Linux `FrameBinder` / Windows `draw`）只认它，每帧做两件事：
+/// [`set_canvas`](Self::set_canvas)（把画布尺寸告诉引擎）+ [`frame_snapshot`](Self::frame_snapshot)
+/// （取货）。**控件不再"要帧"** —— 出帧由引擎自己的节拍驱动，控件的 tick / `draw`
+/// 只是呈现时机。Windows 另用 `is_alive()` 判断引擎还在不在。
 ///
 /// 它**不拥有**引擎（没有守卫）：命令通道只是个取消令牌的接收方，`stop()` 之后会
 /// 静默失败。控件侧导入失败之类的信号同样走它。
@@ -292,7 +340,7 @@ impl Request {
 pub struct ViewSource {
     id: u64,
     frames: Arc<FrameSlot>,
-    request: Arc<Request>,
+    canvas: Canvas,
     engine: ActorHandle<ErikaEngine>,
     bound: Arc<AtomicBool>,
 }
@@ -301,18 +349,22 @@ impl ViewSource {
     pub(crate) fn new(
         id: u64,
         frames: Arc<FrameSlot>,
-        request: Arc<Request>,
+        canvas: Canvas,
         engine: ActorHandle<ErikaEngine>,
     ) -> Self {
         Self {
             id,
             frames,
-            request,
+            canvas,
             engine,
             bound: Arc::new(AtomicBool::new(false)),
         }
     }
     /// 引擎还在不在跑。`ErikaSession::drop` 之后变 `false` —— 帧回调据此收工。
+    ///
+    /// 只有 Windows 控件用：Linux 的 tick 回调靠 `FrameBinder` 自己的 `ticking` 停，
+    /// Android 根本不在宿主侧取帧。
+    #[cfg(target_os = "windows")]
     pub(crate) fn is_alive(&self) -> bool {
         self.engine.is_alive() // 引擎还在跑（stop() 之后会变 false）
     }
@@ -323,7 +375,13 @@ impl ViewSource {
         source.bound.store(true, Ordering::Relaxed); // 克隆共享同一个 Arc，注册表里那份也变了
         Some(source)
     }
-
+    /// 帧计数器快照（`decoded` / `rendered`，单调递增）。
+    ///
+    /// **不做差分、不清零**：调用方自己记住上一次的值，用 `Δ/Δt` 算速率即可。
+    /// 见 [`FrameCounters`] 的文档。
+    pub fn frame_counters(&self) -> FrameCounters {
+        self.frames.get_counters()
+    }
     pub(crate) fn is_bound(&self) -> bool {
         self.bound.load(Ordering::Relaxed)
     }
@@ -332,17 +390,6 @@ impl ViewSource {
     pub(crate) fn video_aspect(&self) -> Option<f32> {
         let (width, height) = self.frames.video_size()?;
         (width > 0 && height > 0).then(|| width as f32 / height as f32)
-    }
-
-    /// **渲染层每帧调这个**，请求一帧（非阻塞，60Hz 也只会让引擎处理一次）。
-    pub fn request_frame(&self, request: FrameRequest) {
-        {
-            let mut frame = self.request.frame();
-            *frame = request;
-        }
-        if !self.request.want_frame.swap(true, Ordering::AcqRel) {
-            let _ = self.engine.send_cmd(ErikaCmd::Render(RenderCmd::Wake));
-        }
     }
 
     /// 控件侧导入 dma-buf 失败时调：告诉引擎本机出不了帧（引擎据此停止导出、写进状态）。
@@ -361,10 +408,52 @@ impl ViewSource {
         self.frames.set_waker(waker);
     }
 
+    /// 告诉引擎"画布多大"：出帧尺寸（视频比例内接之后的**物理像素**）+ DPI 缩放。
+    ///
+    /// 这是**几何输入，不是要帧的请求** —— 出不出帧、多久出一帧由引擎自己的节拍决定
+    /// （见 `engine/render.rs::pump_frame`）。控件的 `draw` / GTK tick 里每帧调一次即可：
+    /// 幂等，代价是一把无竞争的锁。
+    ///
+    /// 为什么非要宿主告诉它：引擎只知道"视频原始尺寸"，不知道该往多大的画布里出帧；
+    /// `export` 是视频比例在画布里的内接矩形，引擎据此决定真实出帧分辨率，也拿它当
+    /// libass 的 `PlayRes` —— 所以这个值变，字幕/弹幕的排版视口也跟着变。
+    pub fn set_canvas(&self, canvas_size: CanvasSize) {
+        *self.canvas.size() = canvas_size;
+    }
     /// 摘掉叫醒回调（控件卸载 / 换绑时）。
     #[cfg(target_os = "windows")]
     pub(crate) fn clear_host_waker(&self) {
         self.frames.clear_waker();
+    }
+
+    /// Android：把一块窗口交给引擎（erika 之后自己往上面画）。
+    ///
+    /// 命令面在 [`CanvasCmd::AttachSurface`]。这里**不需要**任何"要帧"信号：出帧的节奏
+    /// 由引擎自己的节拍（`schedule.frame_due()`）决定，窗口只是个"往哪儿画"。
+    #[cfg(target_os = "android")]
+    pub(crate) fn attach_surface(
+        &self,
+        window: crate::android::frames::NativeWindow,
+        size: (u32, u32),
+        scale: f64,
+    ) {
+        use crate::core::cmd::CanvasCmd;
+        let _ = self
+            .engine
+            .send_cmd(ErikaCmd::Canvas(CanvasCmd::AttachSurface {
+                window,
+                size,
+                scale,
+            }));
+    }
+
+    /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）。
+    #[cfg(target_os = "android")]
+    pub(crate) fn detach_surface(&self) {
+        use crate::core::cmd::CanvasCmd;
+        let _ = self
+            .engine
+            .send_cmd(ErikaCmd::Canvas(CanvasCmd::DetachSurface));
     }
 
     /// 现在有没有画面可画（**零成本、非阻塞**）。

@@ -65,7 +65,7 @@ nsh-erika = { path = "…", features = ["escape-hatch"] }
 | 打开后多出什么 | 用来干什么 |
 |---|---|
 | `ErikaSession`（**根**上） | 自己建引擎、自己负责关机：`ErikaSession::create()` → `session.player()` 借一个**无票**句柄。集成测试 / 无头脚本 / 出帧自检用它 |
-| `ErikaPlayer::view()` | 帧源本体（`ViewSource`）：`request_frame` + `frame_snapshot`，自写控件或出帧自检用 |
+| `ErikaPlayer::view()` | 帧源本体（`ViewSource`）：`request_frame` + `frame_snapshot`，自写控件或出帧自检用。**拉取式**宿主（自绘控件 / 无头脚本）每帧调 `request_frame`；推模型宿主由引擎自驱，只读 `frame_snapshot` |
 | `video::{FrameImage, FrameRequest}`（外加平台的 `DmabufFrame` / `SharedTexture`） | 上面那条路的载荷类型 |
 | `ErikaPlayer::call()` / `call_with()` | 在引擎线程上跑 presenter 独有能力：超分 / HDR / 截图 / HUD，以及还没封装的上游 getter |
 | `ErikaPlayer::raw()` | 裸 `erika::Player`。⚠️ 它的**写方法全部绕过 presenter 的音频协调**（实测：直连 `set_playback_rate` 画面变快声音不变）—— 只用来读 |

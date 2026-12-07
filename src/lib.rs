@@ -46,7 +46,7 @@
 //! ┌ 内核层 core/ —— 不认识任何 UI 框架，也不认识 gtk / D2D ──────────────┐
 //! │ engine/     ErikaEngine(actor):PresenterRuntime 的唯一 owner          │
 //! │   engine.rs   结构体 + run 循环 + on_cmd 分派 + 状态发布               │
-//! │   render.rs   on_render + pump_frame：Wake / 出帧 / 保活泵            │
+//! │   render.rs   出帧：门禁 + 三平台的导出分支(Android 才有 on_render)    │
 //! │ cmd.rs      命令词汇表:ErikaCmd 五族                                  │
 //! │ player.rs   ErikaPlayer + ErikaStatus                                │
 //! │ listener.rs 三条订阅通道的出口:ErikaStatusListener / …Listener + ErikaEvent │
@@ -134,10 +134,11 @@
 //! |---|---|---|---|
 //! | Linux | erika 导出线性 dma-buf → `GdkDmabufTexture` → `gtk::Picture` | `linux/native_view.rs` | 跑通（含 VA-API 直通） |
 //! | Windows | D3D11 共享纹理 → `OpenSharedResource` → D2D `DrawBitmap` | `windows/native_view.rs` | 跑通（硬解 + 弹幕） |
-//! | macOS / Android | 未做 | — | `compile_error!` 在编译期挡住 |
+//! | Android | erika 自建 Vulkan swapchain，直接画进 `SurfaceView` 的 `ANativeWindow` | `android/native_view.rs` | 接线中（无帧载荷） |
+//! | macOS | 未做 | — | `compile_error!` 在编译期挡住 |
 //!
 //! 帧载荷抽象成 `FrameImage`（各平台一份变体：Linux 的 `Dmabuf`、Windows 的 `SharedTexture`）；
-//! 帧槽与 `pump_frame` 里"要不要出帧 / 保活泵"的策略是平台无关的，分平台的只有两处：
+//! 帧槽与 `pump_frame` 里"什么时候渲、渲出来怎么发布"的策略是平台无关的，分平台的只有两处：
 //! **怎么导出这一帧**、**怎么把它画到宿主上**。
 //!
 //! 分平台的点就这几处（`TODO(platform)` 已经清干净了）：
@@ -150,21 +151,24 @@
 
 // Linux 和 Windows 各有一条跑通的出帧路径；其它平台还没有适配,
 // 与其让用户对着一堆上游报错猜,不如在编译期直接说清楚。
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
 compile_error!(
-    "nsh-erika 目前只有 Linux（dma-buf）和 Windows（D3D11 共享纹理）两条出帧路径。\
-     macOS（Metal 纹理）和 Android（ANativeWindow）还没做。"
+    "nsh-erika 目前有 Linux（dma-buf）、Windows（D3D11 共享纹理）、\
+     Android（ANativeWindow 直画）三条出帧路径；macOS（Metal 纹理）还没做。"
 );
 mod component;
 mod core;
 mod danmaku_core;
 #[cfg(target_os = "linux")]
 pub(crate) use linux as backend;
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+pub(crate) use android as backend;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "windows")]
 mod windows;
-
 #[cfg(target_os = "windows")]
 pub(crate) use windows as backend;
 
@@ -269,17 +273,18 @@ pub mod events {
 /// [`ErikaVideo`]。
 #[cfg(feature = "escape-hatch")]
 pub mod video {
-    pub use crate::core::source::{FrameImage, FrameRequest, ViewSource};
+    pub use crate::core::source::{CanvasSize, FrameCounters, FrameImage, ViewSource};
     #[cfg(target_os = "windows")]
     pub use crate::windows::frame::SharedTexture;
     #[cfg(target_os = "linux")]
     pub use ::erika::DmabufFrame;
 }
+#[cfg(target_os = "android")]
+pub use nsh::Components as PlatformComponents;
 #[cfg(target_os = "linux")]
 pub use nsh_platform_linux::Components as PlatformComponents;
 #[cfg(target_os = "windows")]
 pub use nsh_platform_windows::Components as PlatformComponents;
-
 // ─── 根：只有这几个 ───────────────────────────────────────────────────────────
 
 /// 打开媒体的请求（路径 / URL / HTTP 头 / 起始位置）。上游类型，根上留一份高频的。
@@ -326,5 +331,37 @@ pub const COMPONENT_NAME: &str = "erika.video";
 /// 调用点是**应用 crate 的根**（`nsh.json` `"rust"` 那个 crate）：nsh 生成的宿主按平台
 /// 去那里找固定名字的入口，不能写在这个库里面。
 pub fn register(component: &PlatformComponents) {
+    // Android 上 Rust 的 panic 默认写 stderr，而 app 的 stderr 是 /dev/null：
+    // nsh 只会在 `catch_unwind` 之后说一句 "native component panicked in `…`"，
+    // 既没有原因也没有位置。这里把它接到 logcat（tag `nsh`）上，别让错误隐身。
+    #[cfg(target_os = "android")]
+    install_android_panic_hook();
     component.register(COMPONENT_NAME, backend::native_view::factory());
+}
+
+/// 把 panic 送进 Android 的 logcat，同时保留默认 hook（桌面调试 / backtrace 还要它）。
+///
+/// 只在 `register` 里装一次；`register` 是 NSH 启动时**最早**会调到我们代码的地方，
+/// 所以连引擎创建、控件构造阶段的 panic 也能被记下来。
+#[cfg(target_os = "android")]
+fn install_android_panic_hook() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let at = info
+                .location()
+                .map(|location| format!("{}:{}", location.file(), location.line()))
+                .unwrap_or_else(|| "unknown".to_owned());
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_owned())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic（payload 不是字符串）".to_owned());
+            log::error!("nsh-erika panic @ {at}: {message}");
+            previous(info);
+        }));
+    });
 }

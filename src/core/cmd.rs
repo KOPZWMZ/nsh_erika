@@ -27,7 +27,7 @@
 //! | [`PlaybackCmd`] | 在不在播 / 播哪一段 | presenter(音频 cork/flush、清视觉、bump 代号) |
 //! | [`SettingsCmd`] | 在播**但换个参数** | presenter(音量在 `audio_output` 上;变速要 time-stretch) |
 //! | [`DanmakuCmd`] | 弹幕轨与样式 | presenter(弹幕整块只在 presenter 上) |
-//! | [`RenderCmd`] | 出不出帧 | 引擎自己(`presenter` + 帧槽) |
+//! | [`CanvasCmd`] | 挂上 / 摘下画布（**只有 Android**） | 引擎自己(`presenter` + 帧槽) |
 //! | [`ErikaCmd::Call`] | 以上都不是 | 见下面的警告 |
 
 use std::time::Duration;
@@ -64,7 +64,8 @@ pub(crate) enum ErikaCmd {
     /// 字幕样式(外观 / 版面)与延迟:同样是整包只在 presenter 上。
     Subtitle(SubtitleCmd),
     /// 渲染握手:动的是引擎自己的出帧路径和帧槽,和媒体无关。
-    Render(RenderCmd),
+    #[cfg(target_os = "android")]
+    Canvas(CanvasCmd),
     /// 控件侧判断本机从此不出帧：导入 dma-buf 失败（Linux）、拿不到共享纹理（Windows）……
     ///
     /// 从适配层发回来的信号 —— 引擎不知道也不区分"导出坏了"还是"导入坏了"：
@@ -169,13 +170,32 @@ pub(crate) enum SubtitleCmd {
     Delay(i64),
 }
 
-/// 渲染握手。只有 `Wake` 一条。
+/// 画布挂载（**只有 Android 有**）。
 ///
-/// 宿主(GTK 控件)不提供别的信号 —— 它不持有 GPU 设备，也没有"窗口可见性"事件可转。
-/// 没人要帧时引擎按 60ms 的音频节拍自己泵（见 `engine/render.rs`），所以没有
-/// "遮挡 / 不可见 / 暂停出帧"之类的命令，也不需要。出帧只有"各平台那一条路"，
-/// 也没有"换设备 / 换后端"之类的命令。
-pub(crate) enum RenderCmd {
-    /// 要一帧(渲染层每帧至多投一次,引擎侧 `swap` 合并)。
-    Wake,
+/// 其它两个平台的宿主给的是"一块能画的地方"（GTK widget / D2D 上下文），出帧完全由
+/// 引擎自己的节拍驱动，没有任何握手命令 —— 所以这一族只存在于 Android。
+///
+/// 那边宿主给的**不是"要帧"而是"一块画布"**：erika 自己建 swapchain 直接往
+/// `ANativeWindow` 上画（见 `android/frames.rs`）。所以命令面变成"挂上 / 摘下这块窗口"。
+#[cfg(target_os = "android")]
+pub(crate) enum CanvasCmd {
+    /// Android：把一块窗口交给引擎（erika 从此直接往上画）。
+    ///
+    /// `window` 是**随命令移交**的一份 `ANativeWindow` 引用：引擎处理完就放掉
+    /// （`NativeWindow::drop` → `ANativeWindow_release`），而 erika 在
+    /// `attach_surface` 内部会自己 acquire 它要的那几份，所以不会出现"悬空窗口"。
+    ///
+    /// 同一个窗口 + 同一个尺寸再来一次 = `resize_surface`（只重建 targets）；
+    /// 换了窗口 = 重新 attach。
+    AttachSurface {
+        /// 一块 `Surface` 背后的窗口，随命令移交一份引用。
+        window: crate::android::frames::NativeWindow,
+        /// 窗口的像素尺寸（`surfaceChanged` 给的）。
+        size: (u32, u32),
+        /// points → px 的倍率（Android 的 `density`）。
+        scale: f64,
+    },
+    /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）——`detach_surface`，
+    /// 之后不再出帧，但音频照常泵（`render_tick` 没有 surface 时是安全的：它只跳过绘制）。
+    DetachSurface,
 }

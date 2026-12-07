@@ -7,18 +7,22 @@
 //! | 宿主给什么 | 交一个 `gtk::Widget` 上去 | 每帧调 `draw(&ID2D1DeviceContext, size)` |
 //! | 一帧从哪来 | erika 导出线性 dma-buf | erika 发布 `MISC_SHARED` 快照 |
 //! | 怎么上屏 | `GdkDmabufTexture` 贴到 `gtk::Picture` | `OpenSharedResource` → `CreateBitmapFromDxgiSurface` → `DrawBitmap` |
-//! | 谁驱动 | GTK frame clock 的 tick 回调 | **本文件的 `draw` 自己续帧**（`ctx.redraw()`）|
+//! | 谁驱动 | GTK frame clock 的 tick（**它要帧**） | **引擎自驱**：本文件只接货 + 呈现 |
 //!
 //! ## 一帧的路径
 //!
 //! ```text
-//! NSH 每帧调 draw(dc, size)
+//! 引擎线程（自驱，按 schedule 的帧节拍）：
+//!  render_tick → 发布 MISC_SHARED 快照 → FrameSlot::wake_host() → ctx.redraw()
+//!                                                                        ↓
+//! NSH 调 draw(dc, size)
 //!  ├ 从 dc 反查 NSH 的 D3D11 device（ID2D1Device2::GetDxgiDevice → GetParent）
-//!  ├ 算物理像素尺寸 + 视频比例的内接矩形 → source.request_frame(..)   ← 要下一帧
+//!  ├ 算物理像素尺寸 + 视频比例的内接矩形 → source.set_canvas(..)  ← 几何是输入，不是请求
 //!  ├ frame_snapshot()：generation 变了才重建（QI → GetSharedHandle → OpenSharedResource
 //!  │                                       → IDXGISurface → CreateBitmapFromDxgiSurface）
-//!  ├ DrawBitmap 到控件中间（letterbox 由我们自己留边）
-//!  └ ctx.redraw()  ← 有新画面才要下一帧，否则停在这里（暂停时不空转）
+//!  └ DrawBitmap 到控件中间（letterbox 由我们自己留边）
+//!
+//! 没有周期性时钟：没人叫就不画，画完就停（暂停 = 零重绘）。
 //! ```
 //!
 //! ## 为什么这么绕
@@ -48,13 +52,16 @@ use nsh_platform_windows::{
         core::Interface,
     },
 };
-use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
+
+use std::time::Instant;
 
 use crate::core::source::export_size;
-use crate::core::source::{FrameImage, FrameRequest, ViewSource};
+use crate::core::source::{CanvasSize, FrameImage, ViewSource};
 
 /// 注册用的工厂。
 pub(crate) fn factory() -> ComponentFactory {
@@ -79,8 +86,6 @@ pub struct ErikaView {
     /// `NSH_ERIKA_TRACE=1`：每秒一行 tick/paint/frames 统计（和 Linux 共用 `TickProbe`）。
     // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
     probe: RefCell<Option<crate::core::trace::TickProbe>>,
-    /// 心跳线程是否还活着（解绑/卸载时置 `false`）。
-    ticker_alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// 一张已经能画的帧：打开的纹理 + 包在它上面的 D2D 位图。
@@ -108,16 +113,12 @@ impl ErikaView {
             first_frame: Cell::new(false),
             // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
             probe: RefCell::new(crate::core::trace::TickProbe::from_env()),
-            ticker_alive: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
 
 impl Drop for ErikaView {
     fn drop(&mut self) {
-        // 停掉心跳线程（它在下一轮看到 false 就退出）。
-        self.ticker_alive
-            .store(false, std::sync::atomic::Ordering::Relaxed);
         // 控件卸载：把"叫醒我"的回调摘掉，别让帧槽一直攥着宿主上下文。
         if let Some(source) = self.source.take() {
             source.clear_host_waker();
@@ -126,7 +127,7 @@ impl Drop for ErikaView {
 }
 
 impl NativeComponent for ErikaView {
-    /// 每帧被 NSH 调用：要下一帧、把已经到手的那帧画上去。
+    /// NSH 每帧调它把画面画上去：**只取货，不要帧**（出不出帧是引擎自己的事）。
     fn draw(&self, dc: &ID2D1DeviceContext, size: (f32, f32)) {
         let Some(source) = self.source.as_ref() else {
             return;
@@ -148,9 +149,7 @@ impl NativeComponent for ErikaView {
         let aspect = source.video_aspect();
         let export = export_size(aspect, width, height);
 
-        // 每次 draw 都更新几何 + 置"要画面"的旗标；**渲不渲由引擎的节流决定**
-        // （`core/schedule.rs` 的 `Schedule::frame`：按 `FrameRate` 设置）。和 Linux 是同一套。
-        source.request_frame(FrameRequest { export, scale });
+        source.set_canvas(CanvasSize { export, scale });
 
         // 取帧：代号变了（或者换了 dc = 设备重置过）才重建位图 —— 建一次要 QI +
         // OpenSharedResource，不能每帧做。
@@ -194,7 +193,7 @@ impl NativeComponent for ErikaView {
         // 正确分工：**谁产生新帧，谁叫醒宿主** —— 引擎发布时通过 `FrameSlot` 的 waker
         // 调一次 `ComponentContext::redraw()`（见 `source.rs::FrameSlot::wake_host`）。
         if let Some(probe) = self.probe.borrow_mut().as_mut()
-            && probe.tick(Instant::now(), generation, painted)
+            && probe.tick(Instant::now(), painted)
         {
             probe.print(Instant::now());
         }
@@ -218,18 +217,17 @@ impl NativeComponent for ErikaView {
         self.open_failed.set(false);
         match ViewSource::resolve(id) {
             Some(source) => {
-                // 有新帧就让引擎叫我们一声：`ComponentContext` 是 `Send + Sync` 的，
-                // 引擎线程可以直接 `redraw()`（Windows 没有 frame clock，这是唯一不空转的驱动方式）。
+                if let Some(previous) = self.source.replace(source.clone()) {
+                    previous.clear_host_waker();
+                }
                 let cx = self.cx.clone();
-                source.set_host_waker(std::sync::Arc::new(move || cx.redraw()));
-                self.source = Some(source);
-                // Windows 没有帧时钟：按源节奏拉帧就要求"到点有人叫醒 UI 线程"。
-                self.start_ticker();
-                // 立刻画一次 → `draw` 里 `request_frame` 发第一个 Wake，引擎才开始出帧。
+                source.set_host_waker(Arc::new(move || cx.redraw()));
                 self.cx.redraw();
             }
             None => {
-                self.source = None;
+                if let Some(previous) = self.source.take() {
+                    previous.clear_host_waker();
+                }
                 log::warn!("erika.video: source={id} 找不到帧源（句柄已经被 drop 了？）");
             }
         }
@@ -237,34 +235,6 @@ impl NativeComponent for ErikaView {
 }
 
 impl ErikaView {
-    /// 起一个 16ms 的心跳线程，模拟 Linux 那边的帧时钟。
-    ///
-    /// 为什么需要：Windows 的 `draw` 只由"引擎发布了一帧"（waker）或交互触发。
-    /// 按源节奏拉帧之后，两次请求之间会有一段时间没有任何唤醒 —— 链条就断了。
-    /// 心跳保证到点会有人来 `draw`，而**要不要真去要帧**仍由 `draw` 里的排程决定，
-    /// 所以心跳再密也不会多要帧。
-    ///
-    /// 频率取 16ms 和 GTK 的 60Hz 帧时钟一致；解绑/卸载时置 `false`，线程在下一轮退出。
-    fn start_ticker(&mut self) {
-        /// 心跳间隔：和 GTK 的 60Hz 帧时钟对齐。
-        const BEAT: Duration = Duration::from_millis(16);
-        use std::sync::atomic::Ordering;
-        // 先停掉旧的（重新绑定时会再起一个）。
-        self.ticker_alive.store(false, Ordering::Relaxed);
-        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        self.ticker_alive = alive.clone();
-        let cx = self.cx.clone();
-        std::thread::spawn(move || {
-            while alive.load(Ordering::Relaxed) {
-                std::thread::sleep(BEAT);
-                if !alive.load(Ordering::Relaxed) {
-                    break;
-                }
-                cx.redraw();
-            }
-        });
-    }
-
     /// 把一帧共享纹理变成 D2D 位图。失败时返回 `None`（只报一次）。
     fn rebuild(
         &self,

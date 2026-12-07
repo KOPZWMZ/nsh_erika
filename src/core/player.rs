@@ -59,26 +59,35 @@
 //! 想"片源变了才打开"就把 `open` 挂在片源信号的变化上 ——
 //! **别把 `open` 直接写在每次都会重跑的地方**(等于反复重开)。
 //!
-//! # 出帧:按需,不自驱
+//! # 出帧:引擎自驱
 //!
-//! 渲染层每帧调 [`ViewSource::request_frame`](crate::video::ViewSource::request_frame)。
-//! **没有请求就不出帧** —— 不导出、不 capture、不建纹理,窗口被限频时不会空转烧 GPU,
-//! 也不会和 UI 抢同一个队列到抖动。
+//! 出帧的**节拍**和**触发**都在引擎里(`core/schedule.rs` 的 `Schedule::frame`:按
+//! `FrameRate` 跟源 / 固定 30 / 固定 60)。宿主不参与"要不要渲"这个决定:
 //!
-//! ⚠️ 但 `export_frame_dmabuf` / `render_tick` 同时是**音频消费泵**,所以"没人要帧"不能
-//! 等于"完全不动":引擎会在连续 60ms 没有渲染时调一次 `render_tick` 泵音频
-//! (只泵音频/时钟,不发帧)。窗口被 GSK 限频到 1–2Hz 时就是靠它不断音 ——
-//! 少了它,听感是"隔一会儿卡一下"。
+//! | 平台 | 门禁 | 宿主做的事 |
+//! |---|---|---|
+//! | Linux | 无(总是渲) | GTK tick 每 vsync 从帧槽取最新一帧 |
+//! | Windows | 帧槽上有 waker(有控件接货) | 引擎 publish 后 `redraw()` → `draw` 取货 |
+//! | Android | 窗口挂着 | 什么都不做(erika 直接画进 `ANativeWindow`) |
 //!
-//! **别**把这个保活换成上游的 `audio_only_tick()`:它会挂起视频解码,恢复时是一次真
+//! **没有人"要帧"**:`ViewSource` 上唯一的写入口是 [`set_canvas`](crate::video::ViewSource::set_canvas)
+//! (告诉引擎画布多大),读入口是 `frame_snapshot()`(取货)。
+//!
+//! ⚠️ `export_frame_dmabuf` / `render_tick` 同时是**音频消费泵** —— 所以"帧节拍"就是
+//! "音频节拍",没有独立的音频节拍了。也因此:帧节拍被门禁挡住的平台(Windows 没控件 /
+//! Android 没窗口)会**同时**没有画面和声音。
+//!
+//! **别**改用上游的 `audio_only_tick()`:它会挂起视频解码,恢复时是一次真
 //! seek + flush 音频环,窗口可见性一抖就是连续爆音(dev_doc §7 有完整的日志链)。
 
 use crate::core::cmd::{ErikaCmd, PlaybackCmd, SettingsCmd, SubtitleCmd};
 
 use crate::core::engine::ErikaEngine;
+use crate::core::registry::resolve;
 use crate::core::schedule::FrameRate;
 use crate::core::session::{ErikaSession, RESIDENT_SESSION};
 
+use crate::core::source::FrameCounters;
 #[cfg(feature = "escape-hatch")]
 use crate::core::source::ViewSource;
 
@@ -482,7 +491,10 @@ impl ErikaPlayer {
     pub fn frame_rate(&self) -> FrameRate {
         self.engine.get_state().frame_rate
     }
-
+    /// 获取当前的视频解码帧数，引擎渲染帧数。
+    pub fn frame_counters(&self) -> Option<FrameCounters> {
+        resolve(self.id).map(|s| s.frame_counters())
+    }
     /// 订阅**事件流**:erika 的离散事件(状态 / 缓冲 / 轨道 / 选轨 / 错误)逐条转发过来。
     ///
     /// 用途是"**在发生的那一刻**知道":播完切下一集([`ErikaEvent::Ended`](crate::events::ErikaEvent::Ended))、
@@ -640,6 +652,30 @@ impl ErikaPlayer {
     /// 当前轨道选择(直连,零延迟)。给 [`ErikaTracks::selection`] 用。
     pub(crate) fn media_track_selection(&self) -> TrackSelection {
         self.player.track_selection()
+    }
+
+    /// 视频轨的原始尺寸（`None` = 还没 probe 完 / 没有视频轨）。
+    ///
+    /// 用途：**宿主按视频比例摆画面**。erika 把画面铺满它拿到的窗口
+    /// （`attach_surface` 的 metrics 就是窗口大小），所以窗口必须恰好是视频矩形，
+    /// 否则画面被拉伸、弹幕/字幕会溢到黑边上。
+    ///
+    /// - Android：`erika_video()` 的 `SurfaceView` 由 NSH 按元素盒铺满 →
+    ///   把元素做成视频比例（`aspect_ratio` 或算好的宽高）即可；
+    /// - Linux / Windows：控件自己算内接矩形，这个方法给应用做"居中留黑边"用。
+    ///
+    /// 值随 `ErikaEvent::TracksChanged` 更新（打开时 probe 完才有）。
+    pub fn video_size(&self) -> Option<(u32, u32)> {
+        self.media_tracks()
+            .iter()
+            .find(|track| track.kind == erika::TrackKind::Video && track.width > 0)
+            .map(|track| (track.width, track.height))
+    }
+
+    /// 视频宽高比（宽 / 高），给 `aspect_ratio(…)` 或自己算内接矩形用。
+    pub fn video_aspect(&self) -> Option<f32> {
+        self.video_size()
+            .map(|(width, height)| width as f32 / height as f32)
     }
 
     /// 章节列表(打开时读出来的;没有就是空)。UI 做章节跳转用。

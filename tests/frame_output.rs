@@ -42,7 +42,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use nsh_erika::ErikaPlayer;
-use nsh_erika::video::{DmabufFrame, FrameImage, FrameRequest, ViewSource};
+use nsh_erika::video::{CanvasSize, DmabufFrame, FrameImage, ViewSource};
 /// 导出的尺寸。故意取小：这条测试只关心"有没有东西"，不在乎分辨率。
 const EXPORT: (u32, u32) = (128, 128);
 
@@ -62,10 +62,11 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// 每帧都打一遍会把 `--nocapture` 的输出淹掉（实测两百多行）。
 static MMAP_DENIED: AtomicBool = AtomicBool::new(false);
 
-/// 像控件那样"每帧求一次"，直到拿到比 `after` 更新的帧。
+/// 像控件那样"把画布尺寸告诉引擎"，直到拿到比 `after` 更新的帧。
 ///
-/// 无头环境里没有 GTK tick，所以请求必须由测试自己发：`request_frame` 会置
-/// `want_frame` 并唤醒引擎，引擎下一次 `pump_frame` 才会真的导出。
+/// 推模型下出帧由**引擎自己的节拍**驱动，测试不需要（也没有办法）去"要帧"：
+/// 这里每轮只是把画布尺寸重写一遍（幂等），然后轮询帧槽的 `generation`。
+/// 所以这个循环只负责"等"，不负责"催"。
 fn next_frame(
     source: &ViewSource,
     export: (u32, u32),
@@ -74,7 +75,7 @@ fn next_frame(
 ) -> Option<(u64, Arc<FrameImage>)> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        source.request_frame(FrameRequest { export, scale: 1.0 });
+        source.set_canvas(CanvasSize { export, scale: 1.0 });
         let (generation, frame) = source.frame_snapshot();
         if generation > after
             && let Some(image) = frame

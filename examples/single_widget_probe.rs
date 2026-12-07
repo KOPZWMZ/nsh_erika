@@ -25,7 +25,7 @@ use gtk::gio::prelude::ApplicationExtManual;
 use gtk::glib;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
-use nsh_erika::video::{FrameImage, FrameRequest, ViewSource};
+use nsh_erika::video::{CanvasSize, FrameImage, ViewSource};
 use nsh_erika::{ErikaDanmakuSession, ErikaPlayer, MediaRequest};
 use nsh_platform_linux::gtk4 as gtk;
 
@@ -175,7 +175,7 @@ impl ProbeWidget {
         let scale = self.scale_factor() as f64;
         let width = (self.width() as f64 * scale).round().max(1.0) as u32;
         let height = (self.height() as f64 * scale).round().max(1.0) as u32;
-        source.request_frame(FrameRequest {
+        source.set_canvas(CanvasSize {
             export: (width, height),
             scale,
         });

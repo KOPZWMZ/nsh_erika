@@ -8,7 +8,7 @@
 //! | `playback.rs` | `open` / `stop` / `play` / `pause` / `seek` |
 //! | `settings.rs` | 音量 / 倍速 / 音轨 / 字幕轨 |
 //! | `danmaku.rs` | 弹幕开关 / 加轨 / 样式读改写 / 清空 |
-//! | `render.rs` | 出帧握手(`Wake`)+ 出帧 / 没人要帧时的音频泵 |
+//! | `render.rs` | 出帧（门禁 / 三平台的导出分支）|
 //!
 //! 同一个 `impl ErikaEngine` 拆在多个文件里(Rust 允许,只要模块路径一致):
 //! **字段只有这一处声明**,子模块是 `engine` 的后代,按模块可见性可以直接读写。
@@ -22,7 +22,7 @@ use crate::core::player::{
     DanmakuDensity, DanmakuFilter, DanmakuPaint, DanmakuPlacement, DanmakuText, SubtitleSnapshot,
 };
 use crate::core::schedule::{FrameRate, Schedule, frame_interval};
-use crate::core::source::{FrameSlot, Request};
+use crate::core::source::{Canvas, FrameSlot};
 use crate::danmaku::DanmakuSnapshot;
 use crate::state::{ErikaProgress, ErikaStatus};
 
@@ -30,7 +30,7 @@ use actor_lite::{ActorContext, ActorCore, CmdWait, ThreadActor};
 use crossbeam_channel::Receiver;
 
 use erika::presenter::{PresenterConfig, PresenterRuntime};
-use erika::{Player, PlayerConfig, PlayerEvent, RendererBackendPreference};
+use erika::{Player, PlayerEvent};
 mod danmaku;
 mod playback;
 mod render;
@@ -43,20 +43,15 @@ pub(crate) struct ErikaEngine {
 
     /// 帧邮箱（和句柄共享）：导出成功后写进去，渲染层每帧来拉
     frames: Arc<FrameSlot>,
-    /// 渲染握手（和句柄共享）：要不要帧 / 画布尺寸 / DPI
-    request: Arc<Request>,
+    ///  画布尺寸 / DPI
+    canvas: Canvas,
     /// 最近一次错误：**只有 [`fail`](Self::fail) 写**
     error: Option<String>,
     /// erika 的事件流。播放中 `PositionChanged` 每 2ms 一条,所以每轮排空：
     /// 白名单里的离散事实（状态 / 缓冲 / 轨道 / 选轨 / 错误）翻译成事件转发，
     /// 其余（含 `PositionChanged`）直接丢。
     player_events: Receiver<PlayerEvent>,
-    /// 上一轮是否真的出了帧(只给 `NSH_ERIKA_TRACE` 探针看,不参与逻辑)
-    last_rendered: bool,
 
-    /// `NSH_ERIKA_TRACE=1` 时每秒打一行"引擎醒了多少次"(诊断用)
-    // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
-    tick_probe: Option<crate::core::trace::RateProbe>,
     /// 本机**没有可用的出帧路径**（导出失败或控件侧导入失败）。
     ///
     /// 一次置上、不再清除（换片也不清：这是机器能力，不是媒体状态，见 `playback.rs::open`）。
@@ -66,62 +61,58 @@ pub(crate) struct ErikaEngine {
 
     /// 输出帧率目标。`SettingsCmd::FrameRate` 改它，`frame_interval` 读它。
     frame_rate: FrameRate,
-    /// 保活泵失败过。`render_tick` 会继续重试（可能只是一次瞬时错误），
-    /// 所以这是**边沿**标记：失败记一次、成功就复位，日志不刷屏。
-    pump_failed: bool,
     schedule: Schedule,
     /// Windows：presenter 上当前挂着的出图面尺寸 `(宽, 高, DPI 缩放)`。
     ///
     /// Windows 没有"导出一帧"的接口，必须**先 attach 一个 `FlutterTexture` surface**，
     /// erika 才会渲染并发共享纹理快照。尺寸/DPI 变了走 `resize_surface`（只重建 targets），
     /// 不要重新 attach。
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "android"))]
     surface_metrics: Option<(u32, u32, f64)>,
-    /// 诊断（`NSH_ERIKA_TRACE=1`）：每 60 次出帧一行各阶段耗时，实现在 `trace.rs`。
-    // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
-    timings_probe: Option<crate::core::trace::TimingsProbe>,
+
+    /// Android：已经交给引擎的那块窗口地址（**不拥有**，只用来判断"是不是同一个窗口"）。
+    ///
+    /// `Some(x)` 且新来的地址也是 `x`、尺寸没变 → `resize_surface`（只重建 targets）；
+    /// 否则 → 重新 `attach_surface`。地址一定来自一块我们仍持有引用的窗口，
+    /// 所以不会因为对象释放被复用（见 `android/frames.rs`）。
+    #[cfg(target_os = "android")]
+    attached_window: Option<usize>,
 
     /// 源出帧速率的统计窗口：`(窗口起点, 窗口起点时的解码帧数)`。
-    ///
-    /// ⚠️ 必须是**固定时间窗口**，不能拿"两次观测之间的增量"：
-    /// 观测时刻由宿主拉取节奏决定，拉得慢时一次跨过 1 帧却已经过了 50ms，
-    /// 会算成"每帧 50ms"，然后越推越慢（2026-12-02 实测：自锁在 20fps / 全部 3v）。
-    /// 用 Δ帧数/Δt 在 500ms 窗口上统计，采样时刻就不影响结果。
-    source_window: Option<(std::time::Instant, u64)>,
+    source_interval: Option<Duration>,
 }
 impl ErikaEngine {
-    pub(crate) fn new(frames: Arc<FrameSlot>, request: Arc<Request>) -> Self {
+    pub(crate) fn new(frames: Arc<FrameSlot>, canvas: Canvas) -> Self {
         let presenter = new_presenter().unwrap_or_else(|e| panic!("{e}"));
         let player_events = presenter.player().subscribe();
         Self {
             presenter,
             frames,
-            request,
+            canvas,
             error: None,
             player_events,
             video_unavailable: false,
-            pump_failed: false,
-            timings_probe: crate::core::trace::TimingsProbe::from_env(),
-            source_window: None,
-            last_rendered: false,
+            source_interval: None,
             frame_rate: FrameRate::Auto,
             schedule: Schedule::new(),
-            tick_probe: crate::core::trace::RateProbe::from_env("engine tick"),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "android"))]
             surface_metrics: None,
+            #[cfg(target_os = "android")]
+            attached_window: None,
         }
     }
     pub(crate) fn player_clone(&self) -> Player {
         self.presenter.player().clone()
     }
 
-    /// 控制面:执行一条命令,返回"本轮要不要出帧"。
+    /// 控制面:执行一条命令。
     ///
-    /// 只有 [`RenderCmd::Wake`](crate::cmd::RenderCmd::Wake) 是 `true`。渲染家族**不在这里**
-    /// 顺手发布状态 —— `Wake` 每帧都来,发布是白烧;其余各族处理完立刻发布一次。
+    /// 最后的返回值是**历史遗留**（拉取模型用它表示"这一轮该出帧"），现在没有任何调用方
+    /// 使用它；出帧由 `run` 里的 `schedule.frame_due()` 决定。留着只是为了少改一处签名。
     fn on_cmd(&mut self, cmd: ErikaCmd, ctx: &ActorContext<Self>) -> bool {
         match cmd {
-            ErikaCmd::Render(c) => return self.on_render(c, ctx), // Wake → true
+            #[cfg(target_os = "android")]
+            ErikaCmd::Canvas(c) => return self.on_render(c, ctx),
             ErikaCmd::Playback(c) => self.on_playback(c, ctx),
             ErikaCmd::Settings(c) => self.on_settings(c, ctx),
             ErikaCmd::Danmaku(c) => self.on_danmaku(c, ctx),
@@ -169,6 +160,8 @@ impl ErikaEngine {
     ///
     /// 三步的顺序不能换：`status.error` 必须早于事件，否则"事件说错了、状态还是旧的"。
     fn fail(&mut self, ctx: &ActorContext<Self>, message: String) {
+        #[cfg(target_os = "android")]
+        log::error!("{message}");
         self.error = Some(message.clone());
         self.publish(ctx);
         ctx.send_event(ErikaEvent::Error(message));
@@ -229,7 +222,8 @@ impl ErikaEngine {
         // 尺寸自愈：只在"还不知道"时才查一次 `tracks()`（一次 Vec 分配）。
         // `open` 时通常已经写上了；万一那时轨道还没 probe 完，这里补上。
         if self.frames.video_size().is_none() {
-            self.frames.set_video_size(video_size_of(&self.presenter));
+            self.frames
+                .set_video_size(video_info_of(&self.presenter).size);
         }
         ctx.update_state(self.current_status());
         // 进度必须在这里补一次:pause / seek / rate / open 都会换时钟基准,
@@ -262,7 +256,17 @@ impl ErikaEngine {
                 Ok(PlayerEvent::BufferingChanged(buffering)) => {
                     ctx.send_event(ErikaEvent::Buffering(buffering))
                 }
-                Ok(PlayerEvent::TracksChanged(_)) => ctx.send_event(ErikaEvent::TracksChanged), // 不带 Vec
+                Ok(PlayerEvent::TracksChanged(_)) => {
+                    ctx.send_event(ErikaEvent::TracksChanged);
+                    // 轨道可能是晚到的（或换轨）：补一次容器信息
+                    let info = video_info_of(&self.presenter);
+                    if self.frames.video_size().is_none() {
+                        self.frames.set_video_size(info.size)
+                    }
+                    if self.source_interval.is_none() {
+                        self.source_interval = info.interval
+                    }
+                } // 不带 Vec
                 Ok(PlayerEvent::TrackSelectionChanged(selection)) => {
                     ctx.send_event(ErikaEvent::TrackSelectionChanged(selection))
                 }
@@ -292,8 +296,7 @@ impl ActorCore for ErikaEngine {
 impl ThreadActor for ErikaEngine {
     fn run(mut self, mut ctx: ActorContext<Self>) {
         loop {
-            let playing = self.presenter.is_playing() && self.presenter.player().has_open_media();
-            let next_wait = self.schedule.next_wait(playing);
+            let next_wait = self.schedule.next_wait();
             // 睡到"下一个 deadline"或者"来命令"为止。命令只负责处理，不直接决定出帧 ——
             // 出帧由下面的 `frame_due` 判断（宿主每 16ms 敲门，渲不渲由节流说了算）。
             match ctx.recv_cmd_timeout(next_wait) {
@@ -302,44 +305,25 @@ impl ThreadActor for ErikaEngine {
                 Err(CmdWait::Closed) => break, // stop() 或所有句柄都没了
                 _ => break,                    // CmdWait 是 non_exhaustive，留个兜底
             };
-
-            // 出帧节流的周期按**设置**算（`Auto` 跟源，30/60 固定）。源帧率估计每 500ms
-            // 更新一次，这里每轮比一次；变了才改（`set_every` 保留相位，不会挤出一串到点）。
-            let source_interval = {
-                let micros = self.frames.source_frame_micros();
-                (micros > 0).then(|| Duration::from_micros(micros))
-            };
-            let interval = frame_interval(self.frame_rate, source_interval);
+            let playing = self.presenter.is_playing() && self.presenter.player().has_open_media();
+            let interval = frame_interval(self.frame_rate, self.source_interval);
             if interval != self.schedule.frame.every() {
                 self.schedule.frame.set_every(interval);
             }
 
-            // 1) 音频（硬 deadline）
-            if playing && self.schedule.audio_due() {
-                self.pump_audio(); // 只泵音频 / 时钟，不取帧
-                self.schedule.audio_refilled();
-            }
-
-            // 2) 出帧（软 deadline，且必须有人要）
+            // 1) 出帧（软 deadline，且必须有人要）
             if self.schedule.frame_due() {
                 if let Some(reason) = self.pump_frame() {
                     self.fail(&ctx, reason);
                 }
                 self.schedule.frame_advance(); // 渲没渲都推进，否则永远“过期”
             }
-            // 3) 进度（可合并）
+            // 2) 进度（可合并）
             if self.schedule.progress_due() {
                 self.schedule.progress_advance();
                 if playing {
                     self.publish_progress(&ctx);
                 }
-            }
-            // 诊断（`NSH_ERIKA_TRACE=1`，实现在 `trace.rs`）
-            if let Some(probe) = self.tick_probe.as_mut() {
-                // "这一轮到底出帧了没有 / 有没有媒体" —— 卡顿时先看这两个。
-                let (render, media) =
-                    (self.last_rendered, self.presenter.player().has_open_media());
-                probe.tick(|| format!("render={render} has_media={media}"));
             }
             self.forward_player_events(&ctx)
         }
@@ -351,26 +335,37 @@ impl ThreadActor for ErikaEngine {
 /// 它自带一个 wgpu 29 的 device(帧由它导出成 dma-buf,宿主一个 GPU 设备都不用建),
 /// 建一次要几十毫秒 —— 不能在 UI 线程上做。
 fn new_presenter() -> Result<PresenterRuntime, String> {
-    #[cfg(target_os = "linux")]
-    let renderer = RendererBackendPreference::WgpuFallback;
-    #[cfg(target_os = "windows")]
-    let renderer = RendererBackendPreference::PlatformNative;
-    PresenterRuntime::new(PresenterConfig {
-        player: PlayerConfig {
-            renderer,
-            ..PlayerConfig::default()
-        },
-        ..PresenterConfig::default()
-    })
-    .map_err(|error| format!("PresenterRuntime 创建失败: {error}"))
+    PresenterRuntime::new(PresenterConfig::default())
+        .map_err(|error| format!("PresenterRuntime 创建失败: {error}"))
 }
 
-/// 视频轨的原始尺寸。没有视频轨 / 还没 probe 完就是 `None`。
-fn video_size_of(presenter: &PresenterRuntime) -> Option<(u32, u32)> {
-    presenter
-        .player()
-        .tracks()
-        .into_iter()
-        .find(|track| track.kind == erika::TrackKind::Video && track.width > 0)
-        .map(|track| (track.width, track.height))
+fn video_info_of(presenter: &PresenterRuntime) -> VideoInfo {
+    const MIN_FPS: f64 = 1.0;
+    const MAX_FPS: f64 = 240.0;
+
+    let tracks = presenter.player().tracks();
+    let has_video = tracks.iter().any(|t| t.kind == erika::TrackKind::Video);
+    let video = tracks
+        .iter()
+        .find(|t| t.kind == erika::TrackKind::Video && t.width > 0);
+
+    let interval = video
+        .and_then(|t| t.frame_rate.as_ref())
+        .map(|rate| rate.frames_per_second()) // erika::FrameRate
+        .filter(|fps| fps.is_finite() && (MIN_FPS..=MAX_FPS).contains(fps))
+        .map(|fps| Duration::from_secs_f64(1.0 / fps));
+
+    VideoInfo {
+        size: video.map(|t| (t.width, t.height)),
+        interval,
+        has_video,
+    }
+}
+/// 容器声明的视频信息。`open()` 和 `TracksChanged` 各探一次，别每轮调（`tracks()` 会 clone 一个 Vec）。
+struct VideoInfo {
+    size: Option<(u32, u32)>,
+    /// 容器声明的帧间隔。越界/缺失 = `None`（不猜）。
+    interval: Option<Duration>,
+    /// 有没有视频轨 —— 决定"纯音频"要不要退到慢节拍。
+    has_video: bool,
 }

@@ -6,8 +6,8 @@
 //! | 页面 | 建引擎的是 | 有控制条吗 | 验证什么 |
 //! |---|---|---|---|
 //! | ① 生命周期 | `ErikaPlayer::new()`（页面建） | ❌ 只有「返回」 | **进出页面 = 建/销引擎**（首页有线程数读数） |
-//! | ② 外部句柄 | 同上 | ✅ 句柄方法 | 全能力控制：播放/seek/音量/静音/停止 + 进度与事件订阅 |
-//! | ③ 内部自建 | `erika_video().src(uri)`（组件建） | ✅ 只走 props | 纯声明式：`playing` / `volume` / `muted` / `rate` 控制 + `on_progress` / `on_ended` 读回 + `command` 做 seek |
+//! | ② 外部句柄 | 同上 | ✅ 句柄方法 | 全能力控制：播放/seek/音量/静音/**帧率**/停止 + 进度与事件订阅 + **渲染/解码帧率读数** |
+//! | ③ 内部自建 | `erika_video().src(uri)`（组件建） | ✅ 只走 props | 纯声明式：`playing` / `volume` / `muted` / `rate` / `frame_rate` 控制 + `on_progress` / `on_ended` 读回 + `command` 做 seek |
 //!
 //! 三个页面都是**独立组件**，所以「进入 = 建实例」「返回 = 实例销毁」。引擎的生死：
 //!
@@ -22,11 +22,19 @@
 //! TEST_DANMAKU=off TEST_VIDEO=/path/to/video.mkv nsh run   # 不挂弹幕
 //! ```
 //!
+//! 输出帧率：②③ 的控制条上都有个按钮，点一下循环 `Auto → 30 → 60`；
+//! 初始档位也可以用环境变量给（② 走句柄 `set_frame_rate`，③ 走 prop）：
+//!
+//! ```sh
+//! NSH_ERIKA_FRAME_RATE=auto nsh run    # 跟容器声明的帧率（24fps 的片子就 24）
+//! NSH_ERIKA_FRAME_RATE=60   nsh run    # 固定 60（不设时的默认）
+//! ```
+//!
 //! 弹幕两条路，默认第一条（引擎合成），用环境变量切到第二条做对照：
 //!
 //! ```sh
 //! # ① 引擎合成：presenter 把弹幕画进视频帧，M1 目标路径
-//! NSH_ERIKA_FRAME_RATE=60 TEST_VIDEO=... TEST_DANMAKU=... cargo run --release
+//! TEST_VIDEO=... TEST_DANMAKU=... cargo run --release
 //!
 //! # ② 兄弟 Canvas：独立布局 worker + NSH Canvas，旧路径
 //! NSH_ERIKA_DANMAKU_MODE=canvas TEST_VIDEO=... TEST_DANMAKU=... cargo run --release
@@ -60,7 +68,10 @@ fn register_components_linux(components: &PlatformComponents) {
 fn register_components_window(components: &PlatformComponents) {
     nsh_erika::register(components);
 }
-
+#[native_components(android)]
+fn register_components_android(components: &PlatformComponents) {
+    nsh_erika::register(components);
+}
 /// 当前在哪个页面。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -384,9 +395,10 @@ pub fn ExternalPage() -> impl IntoElement {
                 .child(bar().child(tap(|| "← 返回".to_string(), back)));
         }
     };
-    let frame_rate = test_frame_rate();
-    player.set_frame_rate(frame_rate);
-    eprintln!("[demo] 输出帧率 = {frame_rate}");
+    // 输出帧率：Auto → 30 → 60 → Auto 循环。初始值可以被 `NSH_ERIKA_FRAME_RATE` 覆盖（方便 A/B）。
+    let frame_rate = signal(test_frame_rate());
+    player.set_frame_rate(frame_rate.get());
+    eprintln!("[demo] 输出帧率 = {}", frame_rate.get());
     eprintln!("[demo] ExternalPage 挂载：{}", Snapshot::now().line());
     cleanup(move || eprintln!("[demo] ExternalPage 卸载：引擎应该开始销毁"));
 
@@ -407,6 +419,10 @@ pub fn ExternalPage() -> impl IntoElement {
         }
     });
 
+    // 视频宽高比：打开后 probe 完才有，`TracksChanged` 到了就更新。
+    let aspect = signal(player.video_aspect());
+    let aspect_player = player.clone();
+
     // ② 事件：只在"发生的那一刻"用（`StateChanged` 自带新状态，所以这条任务不用持句柄）
     let mut events = player.subscribe_events();
     spawn(async move {
@@ -424,7 +440,11 @@ pub fn ExternalPage() -> impl IntoElement {
                     error.set(Some(text.clone()));
                     println!("Erika 引擎出错了: {text}");
                 }
-                ErikaEvent::TracksChanged => println!("轨道改变了"),
+                ErikaEvent::TracksChanged => {
+                    // 打开后 probe 完才知道视频宽高比：拿到了就更新，画面按它摆。
+                    aspect.set(aspect_player.video_aspect());
+                    println!("轨道改变了");
+                }
                 ErikaEvent::TrackSelectionChanged(_) => println!("选择了轨道"),
                 ErikaEvent::Buffering(buffering) => println!("缓冲状态: {buffering}"),
                 ErikaEvent::Resync { missed } => println!("事件落后，丢了 {missed} 条"),
@@ -527,19 +547,88 @@ pub fn ExternalPage() -> impl IntoElement {
             muted.set(next);
         }
     };
+    // 输出帧率：Auto → 30 → 60 → Auto。和 ③ 一样的循环，只是这边走**句柄方法**
+    // （`set_frame_rate` 进命令队列、引擎下一次重算周期时生效）。
+    // 信号当"当前档位"的基准，避免读引擎状态时的滞后 —— 和音量那组同一个套路。
+    let cycle_frame_rate = {
+        let player = player.clone();
+        let frame_rate = frame_rate;
+        move || {
+            let next = match frame_rate.get() {
+                FrameRate::Auto => FrameRate::Fps30,
+                FrameRate::Fps30 => FrameRate::Fps60,
+                FrameRate::Fps60 => FrameRate::Auto,
+            };
+            player.set_frame_rate(next);
+            frame_rate.set(next);
+            eprintln!("[demo] 输出帧率 → {next}");
+        }
+    };
+
+    // 帧率读数：**每秒**采一次 `frame_counters()`，看两个数。
+    //
+    // - `渲染`：上游的**呈现**次数（`rendered_video_frames`）—— 每一拍真的画了一张图就 +1，
+    //   重复渲同一帧**也算**，所以它 ≈ 节拍（`Fps60` 就是 ≈60/s）；
+    // - `解码`：上游**解出**的帧数（`decoded_video_frames`）—— 只有真的解出新内容才 +1，
+    //   这才是"视频真正的帧率"（24fps 的源就是 ≈24/s）。
+    //
+    // 所以 `渲染 60 / 解码 24` = 同一帧被重复呈现了 2.5 遍（`Auto` 才会降到 24/24）；
+    // 反过来 `解码` 掉而 `渲染` 不掉 = 没内容可画（网络/解码跟不上）。
+    //
+    // 计数器是**单调递增**的，没有"每秒清零"这种接口 —— 基线放在本地（`Cell`），
+    // 所以这个读数只影响自己，不会干扰引擎。
+    let fps_line = signal(String::from("渲染 --/s · 解码 --/s"));
+    let _fps_ticker = stored(set_interval(Duration::from_secs(1), {
+        let player = player.clone();
+        // (上一次的 rendered, 上一次的 decoded, 采样时刻)
+        let last = std::cell::Cell::new(None::<(u64, u64, std::time::Instant)>);
+        move || {
+            let Some(counters) = player.frame_counters() else {
+                fps_line.set("渲染 --/s · 解码 --/s（会话已注销）".to_string());
+                return;
+            };
+            let now = std::time::Instant::now();
+            if let Some((prev_rendered, prev_decoded, at)) = last.get() {
+                let dt = now.duration_since(at).as_secs_f64().max(0.001);
+                let rendered = counters.rendered.saturating_sub(prev_rendered) as f64 / dt;
+                let decoded = counters.decoded.saturating_sub(prev_decoded) as f64 / dt;
+                fps_line.set(format!("渲染 {rendered:.1}/s · 解码 {decoded:.1}/s"));
+            }
+            last.set(Some((counters.rendered, counters.decoded, now)));
+        }
+    }));
+
+    // 画面容器的尺寸（`on_layout` 给），配合视频宽高比算内接矩形。
+    let stage_size = signal(Size::<Points>::default());
 
     // 页面自己 open + play + 挂弹幕：所以**不传 `src`**（组件不该再开一遍 —— 换片那条
     // 路径会清掉弹幕轨），也不写 `playing`（不干预）。画面只负责显示。
     let video = nsh_erika::erika_video_for(player.clone()).flex_1();
-    let stage = if overlay_probe_enabled {
-        stack().flex_1().child(video).child(overlay_probe())
+    let stage: AnyElement = if overlay_probe_enabled {
+        stack()
+            .flex_1()
+            .child(video)
+            .child(overlay_probe())
+            .into_element()
     } else if let Some(layer) = canvas_layer {
         stack()
             .flex_1()
             .child(video)
             .child(nsh_erika::danmaku_layer(player.clone(), layer))
+            .into_element()
     } else {
-        stack().flex_1().child(video)
+        view()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .on_layout(move |bounds: &Bounds<Points>| stage_size.set(bounds.size))
+            .child(
+                view()
+                    .w(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).0)))
+                    .h(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).1)))
+                    .child(video),
+            )
+            .into_element()
     };
     // 复现 koplay：视频在 Screen 里（nav_stack/nav_page），而不是直接挂 window content。
     let stage = if nav_probe_enabled {
@@ -592,6 +681,10 @@ pub fn ExternalPage() -> impl IntoElement {
                 },
                 mute,
             ))
+            .child(tap(
+                move || format!("帧率 {}", frame_rate.get()),
+                cycle_frame_rate,
+            ))
             .child(tap(|| "停止".to_string(), stop))
             .child(tap(|| "← 返回（销毁引擎）".to_string(), back))
             .child(
@@ -605,7 +698,8 @@ pub fn ExternalPage() -> impl IntoElement {
                     )
                 })
                 .text_color(move || theme().muted_foreground),
-            ),
+            )
+            .child(text(move || fps_line.get()).text_color(move || theme().muted_foreground)),
     )
 }
 
@@ -764,15 +858,35 @@ pub fn InternalPage() -> impl IntoElement {
 
 /// 片源：`TEST_VIDEO`，默认仓库里的 `media/tiny.mkv`。
 fn test_video() -> String {
-    std::env::var("TEST_VIDEO").unwrap_or_else(|_| "../../media/tiny.mkv".to_string())
+    std::env::var("TEST_VIDEO")
+        .unwrap_or_else(|_| "http://192.168.110.22:8765/video.mkv".to_string())
 }
 
 /// 弹幕：`TEST_DANMAKU`，`off` = 不挂。
-fn test_danmaku() -> String {
-    std::env::var("TEST_DANMAKU").unwrap_or_else(|_| "../../media/danmaku.json".to_string())
+/// 把 `aspect` 的矩形内接到容器里（宽 / 高，居中由父容器负责）。
+///
+/// 和 `nsh_erika` 内部那份 `fit_size` 是同一个公式：erika 把画面铺满窗口，
+/// 所以窗口必须恰好是视频矩形。
+fn fit_video(aspect: Option<f32>, size: Size<Points>) -> (f32, f32) {
+    let (width, height) = (size.width.0, size.height.0);
+    match aspect {
+        Some(aspect) if aspect.is_finite() && aspect > 0.0 && width > 0.0 && height > 0.0 => {
+            if width / height > aspect {
+                (height * aspect, height)
+            } else {
+                (width, width / aspect)
+            }
+        }
+        _ => (width, height),
+    }
 }
 
-/// 输出帧率：`NSH_ERIKA_FRAME_RATE=auto|30|60`，默认 `auto`（跟视频源）。
+fn test_danmaku() -> String {
+    std::env::var("TEST_DANMAKU")
+        .unwrap_or_else(|_| "http://192.168.110.22:8765/danmaku.json".to_string())
+}
+
+/// 输出帧率：`NSH_ERIKA_FRAME_RATE=auto|30|60`，**不设时是 Auto**（跟源那条路要靠它显式打开）。
 fn test_frame_rate() -> nsh_erika::FrameRate {
     let Ok(value) = std::env::var("NSH_ERIKA_FRAME_RATE") else {
         return nsh_erika::FrameRate::default();
@@ -809,8 +923,41 @@ struct Snapshot {
     names: Vec<(String, usize)>,
 }
 
+/// Windows：取一个线程的描述名（`GetThreadDescription`，Win10 1607+）。
+///
+/// 拿不到就返回 `<none>`：线程数照样算，只是名字归到 `<none>` 一栏。
+#[cfg(target_os = "windows")]
+fn thread_name(tid: u32) -> String {
+    use windows::Win32::Foundation::{CloseHandle, HLOCAL, LocalFree};
+    use windows::Win32::System::Threading::{
+        GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let Ok(handle) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) else {
+            return "<none>".to_owned();
+        };
+        let name = match GetThreadDescription(handle) {
+            Ok(description) => {
+                let text = description
+                    .to_string()
+                    .unwrap_or_else(|_| "<none>".to_owned());
+                // 描述字符串是 LocalAlloc 出来的，必须还回去。
+                let _ = LocalFree(Some(HLOCAL(description.0 as *mut core::ffi::c_void)));
+                text
+            }
+            Err(_) => "<none>".to_owned(),
+        };
+        let _ = CloseHandle(handle);
+        name
+    }
+}
+
 impl Snapshot {
-    #[cfg(target_os = "linux")]
+    /// Linux **和 Android**：两边都是 Linux 内核，`/proc/self` 都能读（App 读自己的
+    /// `/proc` 是允许的）。Rust 里 `target_os = "linux"` 对 Android **不成立**，所以这里
+    /// 两个都得列上。
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn now() -> Self {
         let mut names: std::collections::BTreeMap<String, usize> = Default::default();
         let mut threads = 0;
@@ -843,9 +990,17 @@ impl Snapshot {
                 };
                 let target = target.to_string_lossy();
                 fds += 1;
-                if target.contains("dma-buf") || target.contains("dmabuf") {
+                // Android 的图形设备不叫 /dev/dri：kgsl（高通）、mali、dma_heap 都可能出现。
+                if target.contains("dma-buf")
+                    || target.contains("dmabuf")
+                    || target.contains("dma_heap")
+                {
                     fd_dmabuf += 1;
-                } else if target.contains("/dev/dri") {
+                } else if target.contains("/dev/dri")
+                    || target.contains("/dev/kgsl")
+                    || target.contains("/dev/mali")
+                    || target.contains("/dev/kgsl-3d0")
+                {
                     fd_dri += 1;
                 }
             }
@@ -882,8 +1037,102 @@ impl Snapshot {
         }
     }
 
-    /// 别的平台没有等价物：返回 0，界面上显示 0 —— **不代表没有泄漏**。
-    #[cfg(not(target_os = "linux"))]
+    /// Windows：没有 `/proc`，用 Win32 的等价物（见下面 `now` 的那份实现）。
+    ///
+    /// | 指标 | Linux/Android | Windows |
+    /// |---|---|---|
+    /// | 线程数 + 名字 | `/proc/self/task/*/comm` | ToolHelp 快照 + `GetThreadDescription` |
+    /// | RSS | `VmRSS` | `GetProcessMemoryInfo().WorkingSetSize` |
+    /// | fd 数 | `/proc/self/fd` | `GetProcessHandleCount`（句柄数） |
+    /// | dma-buf / GPU fd | fd 的 link target | **无等价**：恒为 0，只能看句柄总数趋势 |
+    /// | PSS 拆分 | `smaps_rollup` | **无等价**：恒为 0 |
+    ///
+    /// ⚠️ 这份实现**没有在 Windows 上编译验证过**（开发机只编 Linux/Android）。
+    #[cfg(target_os = "windows")]
+    fn now() -> Self {
+        use std::collections::BTreeMap;
+
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                Thread32Next,
+            },
+            ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::{
+                GetCurrentProcess, GetCurrentProcessId, GetProcessHandleCount,
+                GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+            },
+        };
+
+        let mut names: BTreeMap<String, usize> = Default::default();
+        let mut threads = 0;
+        let pid = unsafe { GetCurrentProcessId() };
+        // 线程：一遍 ToolHelp 快照，按 owner pid 过滤；名字走 GetThreadDescription（Win10 1607+）。
+        match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) } {
+            Ok(snapshot) => {
+                let mut entry = THREADENTRY32 {
+                    dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { Thread32First(snapshot, &mut entry) }.is_ok() {
+                    loop {
+                        if entry.th32OwnerProcessID == pid {
+                            threads += 1;
+                            let name = thread_name(entry.th32ThreadID);
+                            *names.entry(name).or_insert(0) += 1;
+                        }
+                        if unsafe { Thread32Next(snapshot, &mut entry) }.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = unsafe { CloseHandle(snapshot) };
+            }
+            Err(_) => {}
+        }
+
+        // 内存：工作集字节数 / 1024 = KiB，和 Linux 那边的 `VmRSS` 同量级。
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        let rss_kb = if unsafe {
+            GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut counters,
+                std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            )
+        }
+        .is_ok()
+        {
+            counters.WorkingSetSize as u64 / 1024
+        } else {
+            0
+        };
+
+        // 句柄数：Windows 上的"fd 数"。GPU/驱动泄漏会体现在这里（分不出对象类型）。
+        let mut handles = 0u32;
+        let fds = if unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut handles) }.is_ok() {
+            handles as usize
+        } else {
+            0
+        };
+
+        Self {
+            threads,
+            rss_kb,
+            fds,
+            // 这两项在 Windows 上没有等价物：**0 不代表没有泄漏**。
+            fd_dmabuf: 0,
+            fd_dri: 0,
+            pss_anon: 0.0,
+            pss_file: 0.0,
+            pss_shmem: 0.0,
+            names: names.into_iter().collect(),
+        }
+    }
+
+    /// 其它平台（macOS 等）还没有等价实现：返回 0，界面上显示 0
+    /// —— **不代表没有泄漏**。
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "windows")))]
     fn now() -> Self {
         Self {
             threads: 0,
