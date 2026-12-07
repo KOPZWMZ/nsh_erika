@@ -143,7 +143,7 @@ impl ErikaEngine {
             return None;
         }
         #[cfg(target_os = "windows")]
-        if self.frames.has_waker() {
+        if !self.frames.has_waker() {
             return None;
         }
         #[cfg(target_os = "android")]
