@@ -175,7 +175,7 @@ impl ProbeWidget {
         let scale = self.scale_factor() as f64;
         let width = (self.width() as f64 * scale).round().max(1.0) as u32;
         let height = (self.height() as f64 * scale).round().max(1.0) as u32;
-        source.set_canvas(CanvasSize {
+        source.set_canvas_size(CanvasSize {
             export: (width, height),
             scale,
         });

@@ -99,10 +99,17 @@ pub(crate) fn fit_size(aspect: Option<f32>, width: f32, height: f32) -> (f32, f3
 /// 引擎出帧尺寸（物理像素，取整）。
 pub(crate) fn export_size(aspect: Option<f32>, width: u32, height: u32) -> (u32, u32) {
     let (width, height) = fit_size(aspect, width as f32, height as f32);
-    (
-        (width.round() as u32).max(1),
-        (height.round() as u32).max(1),
-    )
+    let (mut w, mut h) = (width.round().max(1.0), height.round().max(1.0));
+
+    // 超过上限就**按比例**整体缩到线上（保住宽高比，至少 1px）
+    let pixels = w as u64 * h as u64;
+    let cap = 1920 * 1080;
+    if pixels > cap {
+        let k = (cap as f32 / pixels as f32).sqrt();
+        w = (w * k).floor().max(1.0);
+        h = (h * k).floor().max(1.0);
+    }
+    (w as u32, h as u32)
 }
 
 /// 帧邮箱：1 格、最后写入者胜。
@@ -167,14 +174,11 @@ pub(crate) struct FrameSlot {
 /// }
 /// last = Some((cur, now));
 /// ```
-///
-/// ⚠️ 两个字段是分别读的，中间可能被引擎写一次 —— 并发下它们可能差一帧，
-/// 对"算个速率/看个倍率"没有影响，所以故意不为此加锁。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameCounters {
-    /// **解出**的帧数（上游累计）：只有真的解出新内容才 +1。
+    /// 解码帧数
     pub decoded: u64,
-    /// **呈现**次数（上游累计）：每一拍真的画了一张图就 +1，重复渲同一帧也算。
+    /// 渲染帧数
     pub rendered: u64,
 }
 
@@ -323,6 +327,10 @@ impl Canvas {
     pub(crate) fn size(&self) -> MutexGuard<'_, CanvasSize> {
         self.size.lock().unwrap_or_else(|p| p.into_inner())
     }
+    pub(crate) fn has_size(&self) -> bool {
+        let canvas_size = self.size();
+        canvas_size.export.0 > 0 && canvas_size.export.1 > 0
+    }
 }
 
 /// 一个会话的**视图侧**：帧槽 + 画布几何 + 命令通道。
@@ -417,7 +425,7 @@ impl ViewSource {
     /// 为什么非要宿主告诉它：引擎只知道"视频原始尺寸"，不知道该往多大的画布里出帧；
     /// `export` 是视频比例在画布里的内接矩形，引擎据此决定真实出帧分辨率，也拿它当
     /// libass 的 `PlayRes` —— 所以这个值变，字幕/弹幕的排版视口也跟着变。
-    pub fn set_canvas(&self, canvas_size: CanvasSize) {
+    pub fn set_canvas_size(&self, canvas_size: CanvasSize) {
         *self.canvas.size() = canvas_size;
     }
     /// 摘掉叫醒回调（控件卸载 / 换绑时）。

@@ -21,7 +21,7 @@ use crate::core::listener::ErikaEvent;
 use crate::core::player::{
     DanmakuDensity, DanmakuFilter, DanmakuPaint, DanmakuPlacement, DanmakuText, SubtitleSnapshot,
 };
-use crate::core::schedule::{FrameRate, Schedule, frame_interval};
+use crate::core::schedule::{AUDIO_MARGIN, FrameRate, Schedule, frame_interval};
 use crate::core::source::{Canvas, FrameSlot};
 use crate::danmaku::DanmakuSnapshot;
 use crate::state::{ErikaProgress, ErikaStatus};
@@ -231,7 +231,35 @@ impl ErikaEngine {
         // 少了这一句,进度条会一直停在旧位置。
         self.publish_progress(ctx);
     }
-
+    /// 现在该不该渲这一帧。
+    ///
+    /// 三件事全都要成立：
+    /// 1. 本机有出帧路径（`video_unavailable` 是 latch，坏了就永远不再试）；
+    /// 2. 有地方画（平台事实：控件接货 / 窗口挂着）—— **Linux 没有这一条**；
+    /// 3. 这块地方现在看得见（宿主声明，见 `Canvas::visible`）。
+    ///
+    /// **节奏不在这里**：多久渲一次永远由 `schedule.frame_due()` 决定。
+    fn can_show(&self) -> bool {
+        if self.video_unavailable {
+            return false;
+        }
+        #[cfg(target_os = "windows")]
+        if !self.frames.has_waker() {
+            return false;
+        }
+        #[cfg(target_os = "android")]
+        if self.surface_metrics.is_none() {
+            return false;
+        }
+        true
+    }
+    fn frame_period(&self) -> Duration {
+        if self.can_show() {
+            frame_interval(self.frame_rate, self.source_interval)
+        } else {
+            AUDIO_MARGIN
+        }
+    }
     /// 排空 erika 的事件流，把**白名单里的离散事实**翻译成 [`ErikaEvent`] 转发出去。
     ///
     /// 纯转发：这里不判断"该不该通知"，也不更新状态 —— 上游说什么就转什么，
@@ -264,7 +292,8 @@ impl ErikaEngine {
                         self.frames.set_video_size(info.size)
                     }
                     if self.source_interval.is_none() {
-                        self.source_interval = info.interval
+                        self.source_interval = info.interval;
+                        self.schedule.set_frame(self.frame_period());
                     }
                 } // 不带 Vec
                 Ok(PlayerEvent::TrackSelectionChanged(selection)) => {
@@ -306,11 +335,10 @@ impl ThreadActor for ErikaEngine {
                 _ => break,                    // CmdWait 是 non_exhaustive，留个兜底
             };
             let playing = self.presenter.is_playing() && self.presenter.player().has_open_media();
-            let interval = frame_interval(self.frame_rate, self.source_interval);
-            if interval != self.schedule.frame.every() {
-                self.schedule.frame.set_every(interval);
-            }
-
+            // let interval = self.frame_period();
+            // if interval != self.schedule.frame.every() {
+            //     self.schedule.frame.set_every(interval);
+            // }
             // 1) 出帧（软 deadline，且必须有人要）
             if self.schedule.frame_due() {
                 if let Some(reason) = self.pump_frame() {

@@ -67,6 +67,7 @@ impl ErikaEngine {
                 self.source_interval = info.interval.or(
                     if info.has_video { None } else { Some(SLOWEST) }, // 纯音频：别按 60Hz 空跑
                 );
+                self.schedule.set_frame(self.frame_period());
             }
             Err(e) => {
                 // 锁外阻塞

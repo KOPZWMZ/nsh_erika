@@ -100,6 +100,7 @@ impl FrameBinder {
             let scale = widget.scale_factor() as f64;
             let width = (widget.width() as f64 * scale).round().max(1.0) as u32;
             let height = (widget.height() as f64 * scale).round().max(1.0) as u32;
+            
             // 按**视频宽高比**出帧：exports 是视频比例在控件里的内接矩形，不是整块控件。
             // 两个好处：
             //   1. 少合成/少搬运一大截像素（竖版控件里放 16:9 的片子能省一半以上）；
@@ -112,7 +113,7 @@ impl FrameBinder {
             // 为什么节流在引擎侧：宿主只有一个 60Hz 的帧时钟，拿它去猜"内容该多久一帧"
             // 要么被取整（24 → 20fps），要么要自己维护相位。引擎手里有解码器的真实出帧
             // 计数，判断"该不该渲"在那里最准。
-            source.set_canvas(CanvasSize {
+            source.set_canvas_size(CanvasSize {
                 export,
                 scale,
             });

@@ -75,7 +75,7 @@ fn next_frame(
 ) -> Option<(u64, Arc<FrameImage>)> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        source.set_canvas(CanvasSize { export, scale: 1.0 });
+        source.set_canvas_size(CanvasSize { export, scale: 1.0 });
         let (generation, frame) = source.frame_snapshot();
         if generation > after
             && let Some(image) = frame

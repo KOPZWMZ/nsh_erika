@@ -60,7 +60,9 @@ fn interval_for_source(source_interval: Option<Duration>) -> Duration {
 
 /// 固定 30fps 的周期（60Hz 宿主上正好两拍）。
 const THIRTY_FPS: Duration = Duration::from_nanos(33_333_333);
-
+/// **不可见时**的节拍：只喂音频 / 推进解码，不导出、不发布。
+/// 音频环通常在 100ms 以上，60ms 一拍足够。
+pub(super) const AUDIO_MARGIN: Duration = Duration::from_millis(60);
 /// 按**设置**算"引擎多久渲一帧"。
 ///
 /// - `Auto`：跟源的出帧节奏（`interval_for_source`）；
@@ -95,9 +97,9 @@ impl Schedule {
     }
 
     pub(super) fn next_wait(&self) -> Duration {
-        let earliest = self.frame.next.min(self.progress.next);
-
-        earliest
+        self.frame
+            .next
+            .min(self.progress.next)
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(1))
     }
@@ -106,6 +108,15 @@ impl Schedule {
     }
     pub(super) fn frame_advance(&mut self) {
         self.frame.mark()
+    }
+    /// 改帧周期：**重锚到下一个整拍**，绝不在改的瞬间挤出一帧。
+    ///
+    /// ⚠️ 不要直接调 `set_every`：它只改 `every`，`next` 可能已经过期，
+    /// 下一轮 `frame_due()` 会立刻为真 —— 换频率时就会出现"立刻渲一帧"的突发，
+    /// 相位随之锚到一个随机时刻（实测会导致 `paint` 从 60 掉到 35 左右并持续好几秒）。
+    pub(super) fn set_frame(&mut self, every: Duration) {
+        self.frame.set_every(every);
+        self.frame.mark(); // 或 frame_advance 的等价物
     }
     pub(super) fn progress_due(&self) -> bool {
         self.progress.due_at(Instant::now() + EARLY)
@@ -149,10 +160,6 @@ impl Tick {
             every,
             next: Instant::now(),
         }
-    }
-
-    pub(super) fn every(&self) -> Duration {
-        self.every
     }
 
     /// 到点没有。纯算术，**不重置**。

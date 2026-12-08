@@ -67,22 +67,12 @@ impl ErikaEngine {
     }
 
     pub(super) fn pump_frame(&mut self) -> Option<String> {
-        // 门禁 = 「现在有没有人能接这一帧」。三个平台三个事实：
-        //
-        // - Linux：**没有门禁**。引擎总是按节拍渲（窗口藏起来也一样 —— 这是刻意取舍：
-        //   换三平台同构，见 dev_doc）。
-        // - Windows：有控件挂着并注册了 waker（推模型：引擎自己决定何时渲，宿主只负责
-        //   接货 + 呈现）。它是**电平**信号，不会因为某一帧没画而掉成 false。
-        // - Android：画布（窗口）挂着 —— erika 直接往 `ANativeWindow` 上画。
-        //
-        // 注意「节奏」不在这里：三个平台一样，都由 `schedule.frame_due()` 决定（见 `run`）。
-
-        #[cfg(target_os = "windows")]
-        if !self.frames.has_waker() {
-            return None;
-        }
-        #[cfg(target_os = "android")]
-        if self.surface_metrics.is_none() {
+        if !self.can_show() {
+            let time = self.presenter.media_time().as_secs_f64();
+            println!("只泵音频");
+            if let Err(e) = self.presenter.render_tick(time) {
+                log::warn!("erika.video: 后台 render_tick 失败: {e}"); // 或做成边沿日志
+            }
             return None;
         }
         self.render_now()
@@ -93,17 +83,13 @@ impl ErikaEngine {
         }
     }
     pub(crate) fn render_now(&mut self) -> Option<String> {
-        // 已知本机出不了帧：别再调导出（它只会再失败一次）。音频由 60ms 音频节拍管。
-        if self.video_unavailable {
-            return None;
-        }
         // Android 不用这两个值（窗口尺寸在 attach 时已经交给 erika），cfg 掉免得 unused。
         #[cfg(not(target_os = "android"))]
         let (width, height, scale) = {
-            let canvas_size = *self.canvas.size();
-            if canvas_size.export.0 == 0 || canvas_size.export.1 == 0 {
+            if !self.canvas.has_size() {
                 return None;
             }
+            let canvas_size = *self.canvas.size();
             (
                 canvas_size.export.0,
                 canvas_size.export.1,

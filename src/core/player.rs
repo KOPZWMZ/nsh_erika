@@ -70,7 +70,7 @@
 //! | Windows | 帧槽上有 waker(有控件接货) | 引擎 publish 后 `redraw()` → `draw` 取货 |
 //! | Android | 窗口挂着 | 什么都不做(erika 直接画进 `ANativeWindow`) |
 //!
-//! **没有人"要帧"**:`ViewSource` 上唯一的写入口是 [`set_canvas`](crate::video::ViewSource::set_canvas)
+//! **没有人"要帧"**:`ViewSource` 上唯一的写入口是 [`set_canvas_size`](crate::video::ViewSource::set_canvas)
 //! (告诉引擎画布多大),读入口是 `frame_snapshot()`(取货)。
 //!
 //! ⚠️ `export_frame_dmabuf` / `render_tick` 同时是**音频消费泵** —— 所以"帧节拍"就是
