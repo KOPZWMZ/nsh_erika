@@ -170,6 +170,7 @@ impl FrameBinder {
                                 *slot.borrow_mut() = Some(texture);
                                 changed = true;
                                 swapped = true;
+                                source.mark_taken();  
                                 if !first.get() {
                                     first.set(true);
                                     // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）（这条一次性日志也是临时的）
@@ -212,7 +213,7 @@ impl FrameBinder {
                 }
                 painted.set(generation);
             }
-             source.mark_taken(generation);  
+            
             // 换了纹理 / 撤了画面就重绘。放在这里 = 所有 borrow 都已释放；
             // `queue_draw` 可能同步触发 snapshot，绝不能在 borrow_mut 里调。
             if changed {

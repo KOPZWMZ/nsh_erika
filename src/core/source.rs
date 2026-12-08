@@ -28,7 +28,7 @@
 //!
 //! 两边的变体各自只在对应平台编译，帧槽本身没有平台分支。
 
-use std::sync::atomic::Ordering::{Acquire, Release};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -126,7 +126,7 @@ pub(crate) struct FrameSlot {
     texture: Mutex<Option<Arc<FrameImage>>>,
     /// 每写一次 +1。渲染层靠它跳过"同一帧的重复建纹理"。
     generation: AtomicU64,
-    presented: AtomicU64,
+    painted: AtomicU64,
     /// 有新帧时叫醒宿主（Windows 的控件在这里注册 `ComponentContext::redraw`）。
     ///
     /// Linux 不需要：GTK frame clock 每帧自己敲门，控件按 tick 拉就行。
@@ -178,10 +178,30 @@ pub(crate) struct FrameSlot {
 /// ```
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameCounters {
-    /// 解码帧数
+    /// **解出**的帧数（上游 `decoded_video_frames`）：只有真的解出新内容才 +1。
+    ///
+    /// 它才是"视频真正的帧率"—— 24fps 的源就是 ≈24/s。
     pub decoded: u64,
-    /// 渲染帧数
+    /// **引擎出帧次数**（上游 `rendered_video_frames`）：每调一次
+    /// `export_frame_dmabuf` / `render_tick` 就 +1，**包含宿主没接住、被帧槽合并掉的帧**。
+    ///
+    /// 所以它是"节拍"，不是"上屏率" —— 想看真正画到屏幕上多少帧用 [`Self::presented`]。
     pub rendered: u64,
+    /// **真正上屏**的次数：宿主把新帧换上去的那一刻 +1（Android 上由引擎在
+    /// erika 真的提交到窗口时镜像过来）。
+    ///
+    /// 和 [`Self::decoded`] 的比值 = 同一帧被重复呈现了几遍；
+    /// 和 [`Self::rendered`] 的差 = 白渲的量（见 [`Self::wasted`]）。
+    pub presented: u64,
+}
+
+impl FrameCounters {
+    /// 渲了但没上屏的帧数（被帧槽合并 / 宿主没接住）。
+    ///
+    /// 持续 > 0 说明引擎发的比宿主接的快：要么伺服在推后相位，要么合成预算不够。
+    pub fn wasted(&self) -> u64 {
+        self.rendered.saturating_sub(self.presented)
+    }
 }
 
 impl FrameSlot {
@@ -189,7 +209,7 @@ impl FrameSlot {
         Self {
             texture: Mutex::new(None),
             generation: AtomicU64::new(0),
-            presented: AtomicU64::new(0),
+            painted: AtomicU64::new(0),
             #[cfg(target_os = "windows")]
             waker: Mutex::new(None),
             video_size: AtomicU64::new(0),
@@ -197,19 +217,27 @@ impl FrameSlot {
             rendered: AtomicU64::new(0),
         }
     }
-    /// 引擎：还有没有"已发布但没被取走"的帧。
-    pub(crate) fn taken(&self) -> bool {
-        self.generation.load(Acquire) != self.presented.load(Acquire)
+    pub(crate) fn painted(&self) -> u64 {
+        self.painted.load(Relaxed)
+    }
+    /// 宿主：我取走了这个代号。
+    /// 宿主：真的把新帧换上屏幕了（Linux 换纹理 / Windows 重建位图那一刻）。
+    pub(crate) fn mark_taken(&self) {
+        self.painted.fetch_add(1, Relaxed);
     }
 
-    /// 宿主：我取走了这个代号。
-    pub(crate) fn mark_taken(&self, generation: u64) {
-        self.presented.store(generation, Release);
+    /// Android：没有"宿主取帧"这一步（erika 直接提交到 `ANativeWindow`），
+    /// 所以把上游的 `rendered_video_frames` 直接镜像过来 —— 那边每提交一帧就 +1，
+    /// 语义正好等于"上屏次数"。
+    #[cfg(target_os = "android")]
+    pub(crate) fn mirror_presented(&self, rendered: u64) {
+        self.painted.store(rendered, Relaxed);
     }
     pub(crate) fn get_counters(&self) -> FrameCounters {
         FrameCounters {
             decoded: self.decoded.load(Ordering::Relaxed), // ← 拷的是 u64
             rendered: self.rendered.load(Ordering::Relaxed),
+            presented: self.painted.load(Ordering::Relaxed),
         }
     }
     pub(crate) fn set_counters(&self, decoded: u64, rendered: u64) {
@@ -347,7 +375,7 @@ impl Canvas {
 /// 一个会话的**视图侧**：帧槽 + 画布几何 + 命令通道。
 ///
 /// 平台控件（Linux `FrameBinder` / Windows `draw`）只认它，每帧做两件事：
-/// [`set_canvas`](Self::set_canvas)（把画布尺寸告诉引擎）+ [`frame_snapshot`](Self::frame_snapshot)
+/// [`set_canvas_size`](Self::set_canvas_size)（把画布尺寸告诉引擎）+ [`frame_snapshot`](Self::frame_snapshot)
 /// （取货）。**控件不再"要帧"** —— 出帧由引擎自己的节拍驱动，控件的 tick / `draw`
 /// 只是呈现时机。Windows 另用 `is_alive()` 判断引擎还在不在。
 ///
@@ -479,8 +507,13 @@ impl ViewSource {
     pub fn has_frame(&self) -> bool {
         self.frames.has_frame()
     }
-    pub(crate) fn mark_taken(&self, generation: u64) {
-        self.frames.mark_taken(generation);
+    pub(crate) fn mark_taken(&self) {
+        self.frames.mark_taken();
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn mirror_presented(&self, rendered: u64) {
+        self.frames.mirror_presented(rendered);
     }
     /// 一次拿到「代号 + 帧」。代号没变 = 没有新帧。
     ///

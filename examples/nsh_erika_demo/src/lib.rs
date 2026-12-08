@@ -567,34 +567,42 @@ pub fn ExternalPage() -> impl IntoElement {
 
     // 帧率读数：**每秒**采一次 `frame_counters()`，看两个数。
     //
-    // - `渲染`：上游的**呈现**次数（`rendered_video_frames`）—— 每一拍真的画了一张图就 +1，
-    //   重复渲同一帧**也算**，所以它 ≈ 节拍（`Fps60` 就是 ≈60/s）；
-    // - `解码`：上游**解出**的帧数（`decoded_video_frames`）—— 只有真的解出新内容才 +1，
-    //   这才是"视频真正的帧率"（24fps 的源就是 ≈24/s）。
+    // - `上屏`：宿主**真的把新帧换到屏幕上**的次数（`presented`，由控件的 tick / draw 上报）
+    //   —— 这才是"用户实际看到多少帧"；
+    // - `解码`：上游**解出**的新内容帧数（`decoded`）—— 24fps 的源就是 ≈24/s；
+    // - `白渲`：引擎渲了但没上屏的帧数（`rendered - presented`）—— 帧被帧槽合并、
+    //   或者宿主没接住。**持续 > 0 就是浪费**（伺服在推后相位，或合成预算不够）。
     //
-    // 所以 `渲染 60 / 解码 24` = 同一帧被重复呈现了 2.5 遍（`Auto` 才会降到 24/24）；
-    // 反过来 `解码` 掉而 `渲染` 不掉 = 没内容可画（网络/解码跟不上）。
+    // 三个数一起看：
+    //   `上屏 60 / 解码 24 / 白渲 0`  → 理想：60Hz 呈现、一帧没浪费
+    //   `上屏 24 / 解码 24 / 白渲 0`  → `Auto`，1:1，最省
+    //   `白渲` 持续涨                 → 引擎发得比宿主接得快（看探针的 stalls / export）
     //
     // 计数器是**单调递增**的，没有"每秒清零"这种接口 —— 基线放在本地（`Cell`），
     // 所以这个读数只影响自己，不会干扰引擎。
-    let fps_line = signal(String::from("渲染 --/s · 解码 --/s"));
+    let fps_line = signal(String::from("上屏 --/s · 解码 --/s · 白渲 --/s"));
     let _fps_ticker = stored(set_interval(Duration::from_secs(1), {
         let player = player.clone();
-        // (上一次的 rendered, 上一次的 decoded, 采样时刻)
-        let last = std::cell::Cell::new(None::<(u64, u64, std::time::Instant)>);
+        // (上一次的 presented, decoded, rendered, 采样时刻)
+        let last = std::cell::Cell::new(None::<(u64, u64, u64, std::time::Instant)>);
         move || {
             let Some(counters) = player.frame_counters() else {
-                fps_line.set("渲染 --/s · 解码 --/s（会话已注销）".to_string());
+                fps_line.set("上屏 --/s · 解码 --/s · 白渲 --/s（会话已注销）".to_string());
                 return;
             };
             let now = std::time::Instant::now();
-            if let Some((prev_rendered, prev_decoded, at)) = last.get() {
+            if let Some((prev_presented, prev_decoded, prev_rendered, at)) = last.get() {
                 let dt = now.duration_since(at).as_secs_f64().max(0.001);
-                let rendered = counters.rendered.saturating_sub(prev_rendered) as f64 / dt;
+                let presented = counters.presented.saturating_sub(prev_presented) as f64 / dt;
                 let decoded = counters.decoded.saturating_sub(prev_decoded) as f64 / dt;
-                fps_line.set(format!("渲染 {rendered:.1}/s · 解码 {decoded:.1}/s"));
+                let wasted = (counters.rendered.saturating_sub(prev_rendered) as f64 / dt
+                    - presented)
+                    .max(0.0);
+                fps_line.set(format!(
+                    "上屏 {presented:.1}/s · 解码 {decoded:.1}/s · 白渲 {wasted:.1}/s"
+                ));
             }
-            last.set(Some((counters.rendered, counters.decoded, now)));
+            last.set(Some((counters.presented, counters.decoded, counters.rendered, now)));
         }
     }));
 

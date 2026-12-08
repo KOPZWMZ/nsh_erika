@@ -62,6 +62,7 @@ pub(crate) struct ErikaEngine {
     /// 输出帧率目标。`SettingsCmd::FrameRate` 改它，`frame_interval` 读它。
     frame_rate: FrameRate,
     schedule: Schedule,
+    painted_at_publish: u64,
     /// Windows：presenter 上当前挂着的出图面尺寸 `(宽, 高, DPI 缩放)`。
     ///
     /// Windows 没有"导出一帧"的接口，必须**先 attach 一个 `FlutterTexture` surface**，
@@ -95,6 +96,7 @@ impl ErikaEngine {
             source_interval: None,
             frame_rate: FrameRate::Auto,
             schedule: Schedule::new(),
+            painted_at_publish: 0,
             #[cfg(any(target_os = "windows", target_os = "android"))]
             surface_metrics: None,
             #[cfg(target_os = "android")]

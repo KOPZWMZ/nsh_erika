@@ -76,11 +76,14 @@ impl ErikaEngine {
             self.schedule.frame_hold_audio();
             return None;
         }
-        if self.frames.taken() {
+        let now_painted = self.frames.painted();
+        if now_painted == self.painted_at_publish {
             self.schedule.frame_backoff();
         }
         self.schedule.frame_advance();
-        self.render_now()
+        let out = self.render_now();
+        self.painted_at_publish = now_painted;
+        out
     }
     pub(super) fn refresh_frame(&mut self, ctx: &ActorContext<Self>) {
         if let Some(reason) = self.render_now() {
@@ -176,6 +179,8 @@ impl ErikaEngine {
                 Ok(stats) => {
                     self.frames
                         .set_counters(stats.decoded_video_frames, stats.rendered_video_frames);
+                    // 没有宿主取帧这一步：上游每提交一帧就等于上屏一次
+                    self.frames.mirror_presented(stats.rendered_video_frames);
                     None
                 }
                 // 单帧失败**不算**"本机没有出帧路径"：窗口刚换、swapchain 正在重建、
