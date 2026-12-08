@@ -28,6 +28,7 @@
 //!
 //! 两边的变体各自只在对应平台编译，帧槽本身没有平台分支。
 
+use std::sync::atomic::Ordering::{Acquire, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -125,6 +126,7 @@ pub(crate) struct FrameSlot {
     texture: Mutex<Option<Arc<FrameImage>>>,
     /// 每写一次 +1。渲染层靠它跳过"同一帧的重复建纹理"。
     generation: AtomicU64,
+    presented: AtomicU64,
     /// 有新帧时叫醒宿主（Windows 的控件在这里注册 `ComponentContext::redraw`）。
     ///
     /// Linux 不需要：GTK frame clock 每帧自己敲门，控件按 tick 拉就行。
@@ -187,6 +189,7 @@ impl FrameSlot {
         Self {
             texture: Mutex::new(None),
             generation: AtomicU64::new(0),
+            presented: AtomicU64::new(0),
             #[cfg(target_os = "windows")]
             waker: Mutex::new(None),
             video_size: AtomicU64::new(0),
@@ -194,7 +197,15 @@ impl FrameSlot {
             rendered: AtomicU64::new(0),
         }
     }
+    /// 引擎：还有没有"已发布但没被取走"的帧。
+    pub(crate) fn taken(&self) -> bool {
+        self.generation.load(Acquire) != self.presented.load(Acquire)
+    }
 
+    /// 宿主：我取走了这个代号。
+    pub(crate) fn mark_taken(&self, generation: u64) {
+        self.presented.store(generation, Release);
+    }
     pub(crate) fn get_counters(&self) -> FrameCounters {
         FrameCounters {
             decoded: self.decoded.load(Ordering::Relaxed), // ← 拷的是 u64
@@ -468,7 +479,9 @@ impl ViewSource {
     pub fn has_frame(&self) -> bool {
         self.frames.has_frame()
     }
-
+    pub(crate) fn mark_taken(&self, generation: u64) {
+        self.frames.mark_taken(generation);
+    }
     /// 一次拿到「代号 + 帧」。代号没变 = 没有新帧。
     ///
     /// 渲染层每帧调它（`erika.video` 控件的 `FrameBinder`），出帧测试也用它 ——

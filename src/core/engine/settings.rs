@@ -30,6 +30,7 @@ impl ErikaEngine {
             SettingsCmd::FrameRate(rate) => {
                 self.frame_rate = rate;
                 self.schedule.set_frame(self.frame_period());
+                self.refresh_frame(ctx);
             }
             SettingsCmd::AudioTrack(id) => {
                 self.control(ctx, "select_audio_track", move |p| p.select_audio_track(id))

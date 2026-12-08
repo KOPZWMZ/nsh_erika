@@ -166,6 +166,12 @@ impl NativeComponent for ErikaView {
                 *cache = self.rebuild(dc, image, generation);
                 painted = cache.is_some();
             }
+        } // ✅ 电平上报：告诉引擎"我手上最新的是哪个代号"。
+        // 必须在 `if stale` **外面**（每拍都报一次），否则引擎一停发就再也收不到回报。
+        // 唯一例外是"新帧但重建失败"：这时不上报，让引擎仍然认为没被取走，
+        // 下一拍照样重试，而不是把帧覆盖掉。
+        if !stale || painted {
+            source.mark_taken(generation);
         }
 
         // 摆位：视频比例内接控件、居中，多出来的留黑（和 Linux 的 ContentFit::Contain 一致）。

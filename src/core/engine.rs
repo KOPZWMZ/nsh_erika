@@ -344,7 +344,6 @@ impl ThreadActor for ErikaEngine {
                 if let Some(reason) = self.pump_frame() {
                     self.fail(&ctx, reason);
                 }
-                self.schedule.frame_advance(); // 渲没渲都推进，否则永远“过期”
             }
             // 2) 进度（可合并）
             if self.schedule.progress_due() {

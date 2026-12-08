@@ -106,8 +106,16 @@ impl Schedule {
     pub(super) fn frame_due(&self) -> bool {
         self.frame.due()
     }
+    ///正常帧周期
     pub(super) fn frame_advance(&mut self) {
         self.frame.mark()
+    }
+    ///等待取帧的周期，对齐之后变回正常周期
+    pub(super) fn frame_backoff(&mut self) {
+        self.frame.next = Instant::now() + Duration::from_millis(3)
+    }
+    pub(super) fn frame_hold_audio(&mut self) {
+        self.frame.next = Instant::now() + AUDIO_MARGIN
     }
     /// 改帧周期：**重锚到下一个整拍**，绝不在改的瞬间挤出一帧。
     ///

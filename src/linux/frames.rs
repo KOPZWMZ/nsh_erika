@@ -212,6 +212,7 @@ impl FrameBinder {
                 }
                 painted.set(generation);
             }
+             source.mark_taken(generation);  
             // 换了纹理 / 撤了画面就重绘。放在这里 = 所有 borrow 都已释放；
             // `queue_draw` 可能同步触发 snapshot，绝不能在 borrow_mut 里调。
             if changed {

@@ -73,8 +73,13 @@ impl ErikaEngine {
             if let Err(e) = self.presenter.render_tick(time) {
                 log::warn!("erika.video: 后台 render_tick 失败: {e}"); // 或做成边沿日志
             }
+            self.schedule.frame_hold_audio();
             return None;
         }
+        if self.frames.taken() {
+            self.schedule.frame_backoff();
+        }
+        self.schedule.frame_advance();
         self.render_now()
     }
     pub(super) fn refresh_frame(&mut self, ctx: &ActorContext<Self>) {
@@ -117,6 +122,15 @@ impl ErikaEngine {
                 use crate::core::source::FrameImage;
                 use std::sync::Arc;
                 self.frames.publish(Arc::new(FrameImage::Dmabuf(frame)));
+                static LAST: std::sync::Mutex<Option<std::time::Instant>> =
+                    std::sync::Mutex::new(None);
+                let now = std::time::Instant::now();
+                if let Some(last) = LAST.lock().unwrap().replace(now) {
+                    let gap = now.duration_since(last).as_secs_f64() * 1000.0;
+                    if gap < 12.0 || gap > 21.0 {
+                        eprintln!("[pub] gap={gap:.1}ms");
+                    }
+                }
                 let stats = self.presenter.stats();
                 self.frames
                     .set_counters(stats.decoded_video_frames, stats.rendered_video_frames);
