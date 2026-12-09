@@ -134,7 +134,7 @@ cargo run -p nsh-app-erika-demo
 | **输出钉死 SDR** | HDR 片源会被 tone-map 到 SDR |
 | 每帧新建纹理 + 每帧 `OpenSharedResource` | 分配器压力，靠上游池化解决 |
 | legacy `MISC_SHARED` 句柄没有 fence / keyed mutex | 所以生产者只能 `wait_for_gpu` 阻塞等完再交；换 `_NTHANDLE` + fence 才能追上 Linux 的品质（需要上游改） |
-| 出帧由**引擎**驱动（16ms 泵） | 窗口最小化/被遮挡时引擎仍在渲染；省电优化（没人在要帧就退回 50ms 保活）还没做 |
+| 出帧由**引擎**驱动（推模型） | 按 `FrameRate` 的节拍出帧，publish 之后 `redraw()` 叫醒控件。没有控件接货时帧节拍退到 60ms，只泵音频、不出帧 |
 
 ---
 

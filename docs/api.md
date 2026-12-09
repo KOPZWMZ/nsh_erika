@@ -3,7 +3,10 @@
 库对外的全部东西就三块：**一个句柄**（`ErikaPlayer`）、**一块画面**（`erika_video()`）、
 **两个附加句柄**（弹幕 / 字幕）。**原生控件**的 prop 表只有 `source`（帧源号）；
 控制面有两条路：句柄方法（全能力），或者画面元素自己的 props（`src` / `playing` /
-`volume` / `muted` / `rate`，引擎由组件建、也由组件销毁）。
+`volume` / `muted` / `rate` / `frame_rate`，引擎由组件建、也由组件销毁）。
+
+出帧是**引擎自驱**的（推模型）：节拍在引擎里（`FrameRate` 决定多久一帧），宿主只负责把最新
+一帧取走画上去 —— 没有"宿主来要帧"这一步。
 
 谁负责关机只有一条规则：**引擎归组件**。组件创建或认领引擎，卸载即销毁 ——
 页面拿到的句柄只有"使用权"（见「生命周期与线程」）。
@@ -65,8 +68,8 @@ nsh-erika = { path = "…", features = ["escape-hatch"] }
 | 打开后多出什么 | 用来干什么 |
 |---|---|
 | `ErikaSession`（**根**上） | 自己建引擎、自己负责关机：`ErikaSession::create()` → `session.player()` 借一个**无票**句柄。集成测试 / 无头脚本 / 出帧自检用它 |
-| `ErikaPlayer::view()` | 帧源本体（`ViewSource`）：`request_frame` + `frame_snapshot`，自写控件或出帧自检用。**拉取式**宿主（自绘控件 / 无头脚本）每帧调 `request_frame`；推模型宿主由引擎自驱，只读 `frame_snapshot` |
-| `video::{FrameImage, FrameRequest}`（外加平台的 `DmabufFrame` / `SharedTexture`） | 上面那条路的载荷类型 |
+| `ErikaPlayer::view()` | 帧源本体（`ViewSource`）：`set_canvas_size` + `frame_snapshot` + `frame_counters`，自写控件或出帧自检用。宿主每帧只做两件事 —— 报画布尺寸、取最新一帧；**节奏由引擎自己掌握** |
+| `video::{FrameImage, CanvasSize, FrameCounters}`（外加平台的 `DmabufFrame` / `SharedTexture`） | 上面那条路的载荷类型 |
 | `ErikaPlayer::call()` / `call_with()` | 在引擎线程上跑 presenter 独有能力：超分 / HDR / 截图 / HUD，以及还没封装的上游 getter |
 | `ErikaPlayer::raw()` | 裸 `erika::Player`。⚠️ 它的**写方法全部绕过 presenter 的音频协调**（实测：直连 `set_playback_rate` 画面变快声音不变）—— 只用来读 |
 | `danmaku::ErikaDanmaku::update_config()` / `danmaku::DanmakuLayoutConfig` | 上游**整包**样式的写侧（24 字段）。未成组的字段（`scroll_duration_seconds` / `custom_font_face_index` …）只能走它；日常改样式用五组类型化视图。**读**整包也走逃生舱：`player.call_with(\|p\| p.danmaku_config().cloned())` —— 快照里不再放第二份 |
@@ -142,7 +145,8 @@ nsh_erika::erika_video_for(player.clone())   // = erika_video().bind_player(play
 - 组件内部把句柄换成一个号、生成 `native("erika.video")` 元素、把号挂到 `source` prop 上。
   **手写 `native(...)` 走不通**：号是 `pub(crate)` 的，`erika_video()` 是唯一入口。
 
-**props 的三种写法**（`src` / `bind_player` / `playing` / `muted` / `volume` / `rate` / `command`）：
+**props 的三种写法**（`src` / `bind_player` / `playing` / `muted` / `volume` / `rate` /
+`frame_rate` / `command`）：
 
 | 写法 | 含义 |
 |---|---|
@@ -167,11 +171,15 @@ player.seek(Duration::from_secs(30)); // 跳转
 player.set_volume(0.8);               // 0.0..=1.0（f32）
 player.set_muted(true);               // 静音（**不改变** volume）
 player.set_rate(1.5);                 // 倍速
+player.set_frame_rate(FrameRate::Fps60); // 输出帧率（Auto 跟源 / 30 / 60）
 ```
 
 - 这些方法**都是立即返回**的：命令进引擎的队列，引擎在自己的线程里处理。
 - `open` 换片时旧画面会被作废（帧槽清空），控件下一帧自己撤掉上一张图。
 - `stop()` 之后 `play()` 可以直接续上：媒体没关，不需要重新 `open`。
+- **输出帧率**只动引擎的出帧节拍，不动解码侧：`Auto` 跟容器声明的源帧率（24fps 的片子就 24），
+  `Fps30` / `Fps60` 是固定目标（也是上限，宿主刷新率低于它时会被宿主限制）。合成模式下
+  **弹幕帧率 = 输出帧率**；要"视频 24 + 弹幕 60"得用独立弹幕层 `danmaku_layer`。
 - **没有媒体时 `play` / `pause` / `seek` / `stop` 全是安全的 no-op**（不报错）：
   没有片源只是"还没有东西可做"，不是失败。`status.error` 只装真正的失败
   （`open` 失败、解码 / 音频错误、出帧路径不可用）—— 否则组件挂载时那条声明式意图
@@ -258,6 +266,9 @@ erika_video().src(uri).command(move || command.get())
 | `status()` | `state::ErikaStatus`：音量 / 静音 / 弹幕字幕配置 / `error` | 引擎（**命令侧快照**） |
 | `volume()` / `is_muted()` | `status()` 里那两个字段的便捷读法（音量是 **f32**，比较用容差） | 同上 |
 | `last_error()` | `status().error` 的快捷方式 | 同上 |
+| `frame_rate()` | 当前输出帧率设置 | 引擎状态 |
+| `frame_counters()` | `video::FrameCounters`：`decoded`（真解出的帧）/ `rendered`（引擎出帧次数）/ `presented`（真上屏次数）+ `wasted()`。**单调递增不清零**，速率自己差分 | 引擎 |
+| `video_size()` | 视频原始宽高（宿主按比例摆画面用；Android 必须用） | 直连 |
 
 **UI 推荐做法**：低频界面 `set_interval(200ms)` 拉一次就够（按钮按下时再乐观写一遍）；
 要"发生那一刻立刻反应"（播完切下一集、缓冲指示器、错误提示）就订阅事件，见上面三条通道。
@@ -326,7 +337,7 @@ player.tracks().remove_subtitle(track_id);
 
 1. 原因写进 `player.status().error`；
 2. 之后**不再尝试**（一次失败就 latch，不会每帧重试刷屏）；
-3. 上一张画面继续显示，音频继续由保活泵喂。
+3. 上一张画面继续显示，音频照旧由帧节拍喂（门禁挡住的只是"导出/发布"这一步）。
 
 要不要换别的实现、要不要提示用户、要不要整页换掉，**是调用者的事** —— 库不知道宿主还有没有
 别的播放器可用。所以给用户看的界面里最好把 `status.error` 显示出来（示例的状态行就是这么做的）。
@@ -370,16 +381,16 @@ owner。所以：**卸载 = 关机**（摘表 + `engine.stop()`）；没人认�
 
 ## 平台差异（调用方需要知道的）
 
-| | Linux | Windows |
-|---|---|---|
-| 出帧 | erika 导出线性 dma-buf，GDK 直接当纹理 | erika 发布 `MISC_SHARED` 快照，`OpenSharedResource` → D2D bitmap |
-| 每帧额外成本 | 无（池化 3 张，隐式 fence） | 一次 `CopyResource` + 一次 GPU 同步等待 |
-| 谁驱动出帧 | 宿主：GTK frame clock 每帧"要一帧" | 引擎：自己按 16ms 泵，有新画面再**叫醒**控件重绘 |
-| 暂停时 | 不做任何事（没有 tick 就没有请求） | 同样：没有发布就没有重绘 |
-| 后端 | `WgpuFallback`（Vulkan） | `PlatformNative`（D3D11） |
-| 硬解 | VA-API 直通 | D3D11VA |
+| | Linux | Windows | Android |
+|---|---|---|---|
+| 出帧 | erika 导出线性 dma-buf，GDK 直接当纹理 | erika 发布 `MISC_SHARED` 快照，`OpenSharedResource` → D2D bitmap | erika 自建 Vulkan swapchain，直接画进 `ANativeWindow` |
+| 每帧额外成本 | 无（池化 3 张，隐式 fence） | 一次 `CopyResource` + 一次 GPU 同步等待 | 无（宿主拿不到帧，也没有回读） |
+| 谁驱动出帧 | 引擎自驱；GTK frame clock 只从帧槽取最新一帧 | 引擎自驱；publish 之后**叫醒**控件重绘 | 引擎自驱；erika 直接提交，宿主什么都不做 |
+| 暂停时 | 不发布新帧，控件继续显示上一张 | 没有 publish 就没有重绘 | 同上 |
+| 后端 | `WgpuFallback`（Vulkan） | `PlatformNative`（D3D11） | Wgpu（Vulkan swapchain） |
+| 硬解 | VA-API 直通 | D3D11VA | 未实测 |
 
-调用方看到的 API 两边完全一致，差异只在成本与内部机制上。
+调用方看到的 API 三边完全一致，差异只在成本与内部机制上。
 
 ## 已知限制
 
@@ -391,3 +402,5 @@ owner。所以：**卸载 = 关机**（摘表 + `engine.stop()`）；没人认�
 | Linux 需要两个**补丁前置**（wgpu-hal、libass） | 外部消费者必须自己备 | 见 [linux.md](linux.md)，一步脚本 |
 | 弹幕与视频同在一张纹理 | 出帧频率 = max(视频帧率, 弹幕平滑度) | 弹幕流畅时视频会重复合成；分层导出要上游改动 |
 | 4K 高帧率未实测 | — | 这是唯一可能改动路线的未知数 |
+| Android 没有帧载荷 | 宿主侧拿不到像素（截图 / 自绘彩色内容请走宿主 Canvas） | erika 直接画 `ANativeWindow`；`frame_counters()` 照样有值 |
+| 出帧尺寸上限 1920×1080 | 更大的窗口按比例缩到线上 | 线性 dma-buf 的导出成本随像素数走 |

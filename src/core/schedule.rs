@@ -66,7 +66,7 @@ pub(super) const AUDIO_MARGIN: Duration = Duration::from_millis(60);
 /// 按**设置**算"引擎多久渲一帧"。
 ///
 /// - `Auto`：跟源的出帧节奏（`interval_for_source`）；
-/// - `Fps30` / `Fps45` / `Fps60`：固定目标，不再看源。
+/// - `Fps30` / `Fps60`：固定目标，不再看源。
 ///
 /// 固定值是**目标/上限**：源没有新帧时 `export_frame_dmabuf` 仍可能返回 `None`，
 /// 宿主刷新率低于目标时也会被 host tick 限制。
@@ -252,8 +252,7 @@ impl fmt::Display for FrameRate {
 impl FromStr for FrameRate {
     type Err = String;
 
-    /// 接受 `auto` / `source` / `video`、`30` / `30fps`、`45` / `45fps`、`60` / `60fps`
-    /// （大小写不敏感）。
+    /// 接受 `auto` / `source` / `video`、`30` / `30fps`、`60` / `60fps`（大小写不敏感）。
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let value = value.trim().to_ascii_lowercase();
         match value.as_str() {

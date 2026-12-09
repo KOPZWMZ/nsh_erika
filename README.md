@@ -10,12 +10,16 @@
 
 - **这是播放内核的桥，不是播放器**：没有播放列表、没有进度条、没有 UI，控制条由调用者用自己的
   NSH 元素画。解码 / 同步 / 字幕（libass）/ 弹幕 / 音频全在 erika。
+- **引擎自驱的推模型**：出帧的节奏和触发都在引擎里 —— 自己的调度器（`Schedule`：帧 / 进度两个
+  节拍）到点渲一帧、发布进**帧邮箱**（1 格，最后写入者胜）。宿主（GTK frame clock / D2D `draw` /
+  Android 窗口）只是呈现时机，取**最新**一帧，不参与"要不要渲"。
 - **画面零 CPU 回读**：Linux 走线性 dma-buf → `GdkDmabufTexture`；Windows 走 D3D11 共享纹理 →
-  `OpenSharedResource` → D2D `DrawBitmap`。
+  `OpenSharedResource` → D2D `DrawBitmap`；Android 由 erika 自建 Vulkan swapchain 直接画进
+  `SurfaceView` 的 `ANativeWindow`。
+- **输出帧率可选**：`FrameRate::{Auto, Fps30, Fps60}` —— `Auto`（默认）跟容器的源帧率。
 - **两条路线**：
   - `erika_video()` —— 引擎由组件建、也由组件销毁；控制走 props / 事件 / 命令。
   - `erika_video_for(player)` —— 页面建引擎，组件认领所有权并显示；句柄拥有全能力。
-- 原生控件只认一个数字（帧源号），所以引擎放在哪儿都行，画面可以随页面生灭。
 
 ## 快速开始
 
@@ -23,41 +27,44 @@
 
 ```toml
 [dependencies]
-nsh-core = "0.6"
-nsh-base = "0.6"
-nsh-erika = { git = "https://github.com/KOPZWMZ/nsh_erika", tag = "v0.3.0" }
+nsh-core = "0.8"
+nsh-base = "0.8"
+nsh-erika = { git = "https://github.com/KOPZWMZ/nsh_erika", tag = "v0.3.3" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.6", default-features = false }
+nsh-platform-linux = { version = "0.8", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.6", default-features = false }
+nsh-platform-windows = { version = "0.8", default-features = false }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# 注意 crate 名：Android 后端自称 `nsh`，所以用 `package` 改键名。
+nsh = { package = "nsh-platform-android", version = "0.8", default-features = false }
 
 # Linux 必需：erika 的 Vulkan 直接导入要补丁版 wgpu-hal，而 Cargo 不会把依赖仓库里的
-# [patch] 传下来 —— 每个外部 workspace 都得自己写一份。两个 tag 必须一致。
+# [patch] 传下来 —— 每个外部 workspace 都得自己写一份。和 erika 同来源（现在都跟 main）。
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.7" }
+wgpu-hal = { git = "https://github.com/AimesSoft/liberika", branch = "main" }
 ```
 
-⚠️ **先别急着 `cargo build`** —— erika 还要本地原生依赖，两个平台的备法完全不同：
-Linux 见 [docs/linux.md](docs/linux.md)（`bash scripts/prepare-linux-deps.sh` 一键备齐），
-Windows 见 [docs/windows.md](docs/windows.md)。
+⚠️ **先别急着 `cargo build`** —— erika 还要本地原生依赖，三个平台的备法完全不同：
+Linux `bash scripts/prepare-linux-deps.sh`（见 [docs/linux.md](docs/linux.md)）、
+Windows 见 [docs/windows.md](docs/windows.md)、Android `bash scripts/prepare-android-deps.sh`（见下）。
 
 ### 2. 注册控件（**应用 crate 的根**）
 
 ```rust
 use nsh_erika::PlatformComponents;
 
-// `#[native_components(<平台>)]` 自己会加 cfg，所以两个函数平铺写就行。
+// `#[native_components(<平台>)]` 自己会加 cfg，所以三个函数平铺写就行。
 #[native_components(linux)]
-fn components_linux(components: &PlatformComponents) {
-    nsh_erika::register(components);
-}
+fn components_linux(components: &PlatformComponents) { nsh_erika::register(components); }
 
 #[native_components(windows)]
-fn components_windows(components: &PlatformComponents) {
-    nsh_erika::register(components);
-}
+fn components_windows(components: &PlatformComponents) { nsh_erika::register(components); }
+
+#[native_components(android)]
+fn components_android(components: &PlatformComponents) { nsh_erika::register(components); }
 ```
 
 ### 3. 用
@@ -65,7 +72,7 @@ fn components_windows(components: &PlatformComponents) {
 ```rust
 use nsh_core::prelude::*;
 
-// 句柄路线：页面建引擎，组件认领所有权并显示（Linux 常驻，其它平台卸载即销毁）
+// 句柄路线：页面建引擎，组件认领所有权并显示
 let player = nsh_erika::ErikaPlayer::new().expect("引擎起不来");
 player.open(nsh_erika::MediaRequest::new("/path/to/video.mkv"));
 player.play();
@@ -85,26 +92,34 @@ view()
 nsh_erika::erika_video().src(uri).playing(true).volume(0.8)
 ```
 
-`playing` / `muted` / `volume` / `rate` **不写 = 不干预**（`playing` 不写不会自动播）。
+`playing` / `muted` / `volume` / `rate` / `frame_rate` **不写 = 不干预**（`playing` 不写不会自动播）。
 
-### 引擎生命周期
+### Android
 
-`ErikaPlayer::new()` 在 **Linux 上是进程常驻**的：Linux 的 VA-API → Vulkan 桥每建一次会漏
-3 个 `/dev/dri` fd + 4 个驱动线程（FFmpeg 侧，见 CHANGELOG 0.3.1），所以引擎只建一次，离开
-播放页只停播放。其它平台仍是"每页一台、卸载即销毁"（更省内存）。
+- **打包前置**：`libnsh.so` 带一条 `DT_NEEDED libc++_shared.so`，而它不是 Android 系统库 —— 不自己
+  带上，`System.loadLibrary("nsh")` 在动态链接阶段就失败、App 无日志秒退。两个命令：
+  `bash scripts/prepare-android-deps.sh`（从 NDK 取这颗 .so 包成 AAR）、
+  `bash scripts/prepare-android-deps.sh verify`（检查 `DT_NEEDED` 有没有人兑付）。
+  脚本会要 `nsh.json` 里有 `"android": { "libraries": ["vendor/libcxx-shared.aar"] }`。
+- **元素要做成视频比例**：erika 会把画面铺满 `SurfaceView` 的整个窗口 —— 比例不对就拉伸、
+  弹幕字幕溢到黑边。用 `player.video_size()` 或 `aspect_ratio` 定盒。
+- **没有帧载荷**：帧槽在 Android 上永远是空的（宿主拿不到像素），`frame_counters()` 照样有值；
+  panic 会进 logcat（tag `nsh`）。
 
-想**显式**要常驻就用 `ErikaPlayer::new_static()`（任何平台都可用）；它返回的是**无票**句柄：
-组件只显示、不认领，`stop()` 只是停播放，引擎不随句柄销毁。
+## 引擎生命周期
 
-完整 API 见 [docs/api.md](docs/api.md)，可跑的完整示例见
-[`examples/nsh_erika_demo`](examples/nsh_erika_demo)。
+`ErikaPlayer::new()` 在 **Linux 上是进程常驻**的：VA-API → Vulkan 桥每建一次会漏 3 个
+`/dev/dri` fd + 4 个驱动线程（FFmpeg 侧，见 CHANGELOG 0.3.1），所以引擎只建一次 —— 离开播放页
+记得 `stop()`（常驻引擎不随句柄销毁）。其它平台仍是"每页一台、卸载即销毁"。
+想**显式**要常驻就用 `ErikaPlayer::new_static()`（任何平台可用，返回**无票**句柄：组件只显示、
+不认领）。完整 API 见 [docs/api.md](docs/api.md)，可跑的完整示例见 [`examples/nsh_erika_demo`](examples/nsh_erika_demo)。
 
 ## 重点注意
 
 - **不要把画面放进会重跑的区域**（`when` / `dynamic` / 列表）：区域重跑 = 组件重建 = **新引擎**
   （`new_static()` 的常驻句柄除外，重建只是重新绑定画面）。
-- **常驻引擎不随句柄销毁**：Linux 上 `new()` 也是常驻，离开播放页记得 `stop()`。
-- **props 不写 = 不干预**：`playing` / `muted` / `volume` / `rate` 都是如此，默认值由引擎给。
+- **合成模式下弹幕帧率 = 输出帧率**：要 60 的弹幕就 `FrameRate::Fps60`；要"视频 24 + 弹幕 60"
+  用独立弹幕层 `danmaku_layer`（两者别同时开）。
 - **`nsh run` 时 manifest 里的 `[patch]` 不生效**：nsh 生成的 manifest 才是 workspace 根，
   要在 `.cargo/config.toml` 里加 `paths = [".vendor/wgpu-hal"]`（脚本会写）。
 - **上游类型只从 `nsh_erika::erika` 拿**：别在 `Cargo.toml` 里再依赖 liberika，git rev 对不齐
@@ -118,7 +133,8 @@ nsh_erika::erika_video().src(uri).playing(true).volume(0.8)
 | --- | --- | --- |
 | **Linux** | erika 导出线性 dma-buf → GDK 直接导入 → GSK 当纹理采样 | ✅ 跑通（VA-API 硬解 + 弹幕 + 字幕） |
 | **Windows** | erika 发布 `MISC_SHARED` 快照 → `OpenSharedResource` → D2D `DrawBitmap` | ✅ 跑通（D3D11VA 硬解 + 弹幕 + 字幕） |
-| macOS / Android | — | 未做（编译期 `compile_error!` 挡住） |
+| **Android** | erika 自建 Vulkan swapchain，直接画进 `SurfaceView` 的 `ANativeWindow` | ✅ 画面跑通（无帧载荷） |
+| macOS | — | 未做（编译期 `compile_error!` 挡住） |
 
 已知限制见 [docs/api.md](docs/api.md#已知限制)。
 

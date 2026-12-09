@@ -734,7 +734,7 @@ pub fn InternalPage() -> impl IntoElement {
     let volume = signal(1.0_f32);
     // 倍速在 0.5 / 1 / 1.5 / 2 之间循环
     let rate = signal(1.0_f64);
-    // 输出帧率：Auto → 30 → 45 → 60 循环；props 路线演示。
+    // 输出帧率：Auto → 30 → 60 循环；props 路线演示。
     let frame_rate = signal(FrameRate::Auto);
 
     let toggle_playing = {

@@ -295,7 +295,7 @@ pub use ::erika::PlayerState;
 /// **`erika_video_for(player)` = 句柄模式**（你给它一台引擎）。
 pub use component::{ErikaVideo, ErikaVideoElement, ErikaVideoProps, erika_video, erika_video_for};
 pub use core::player::ErikaPlayer;
-/// 输出帧率目标：`Auto`（跟视频源）/ `Fps30` / `Fps45` / `Fps60`。
+/// 输出帧率目标：`Auto`（跟视频源）/ `Fps30` / `Fps60`。
 ///
 /// 句柄用 [`ErikaPlayer::set_frame_rate`]；props 路线用 `ErikaVideoProps::frame_rate`。
 /// 合成模式下弹幕帧率 = 输出帧率，要 60 弹幕请选 `Fps60`。

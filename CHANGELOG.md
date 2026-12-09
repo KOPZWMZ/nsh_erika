@@ -6,6 +6,81 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)：每版分「新增 / 变更
 （破坏性）/ 修复 / 文档」几节，破坏性的写在最显眼的位置。
 
+## [0.3.3] - 2026-12-09
+
+**引擎改成自驱动出帧（推模型），输出帧率可选，新增 Android 桥接。**
+
+> 0.3.2 是这轮重构中途打的 tag（推模型 + Android 桥接落地的节点），没有单独记文档 ——
+> 内容都并进本版。
+
+### 变更（破坏性）
+
+- **出帧从"宿主拉"变成"引擎推"**：删掉整条请求链（`FrameRequest`、`ViewSource::request_frame`、
+  `RenderCmd::Wake` 的握手）。节拍和触发都搬进引擎：新文件 `core/schedule.rs` 里
+  `Schedule`（帧 / 进度两个 `Tick`）+ `FrameRate`，到点渲一帧、`FrameSlot::publish` 进**帧邮箱**
+  （1 格、最后写入者胜），宿主只 `frame_snapshot` **取最新一帧**。自写控件 / 无头脚本的接法随之
+  变了：`set_canvas_size(CanvasSize)`（几何输入，不是"要帧"）+ `frame_snapshot()`（取货）。
+- **删掉整个音频泵**：`export_frame_dmabuf` / `render_tick` 本身就是音频消费泵，所以"帧节拍"就是
+  "音频节拍"，不再有独立的保活路径。代价要记住：帧节拍被门禁挡住的平台（Windows 没有控件接货 /
+  Android 窗口摘下）**画面和声音会一起停**。
+- `RenderCmd` 这一族整个消失；只有 Android 留了 `CanvasCmd::{AttachSurface, DetachSurface}`
+  （挂窗口 / 摘窗口，attach 之后立刻出一帧，不等下一个节拍）。
+- `ErikaStatus` 多一个 `frame_rate`；`ErikaPlayer` 多 `set_frame_rate` / `frame_rate()` /
+  `frame_counters()` / `video_size()`。
+
+### 新增
+
+- **输出帧率可选**：`FrameRate::{Auto, Fps30, Fps60}`，默认 `Auto`（跟容器声明的源帧率，容器没声明
+  才退到 60Hz；纯音频退到 50ms）。句柄走 `ErikaPlayer::set_frame_rate`，props 路线走 `frame_rate`
+  （跨到 TSX 时接受 `"auto" | 30 | 60`）。合成模式下**弹幕帧率 = 输出帧率** —— 要 60 的弹幕就选
+  `Fps60`；"视频 24 + 弹幕 60"那是独立弹幕层的事。
+- **帧计数器**：`ErikaPlayer::frame_counters() -> Option<FrameCounters>`，三平台都有。口径别弄混：
+  `rendered` = 引擎出帧次数（≈ 节拍数，含被帧槽合并掉的）、`decoded` = 真的解出新内容的次数
+  （≈ 源帧率）、`presented` = 真的上屏次数，`wasted()` = 白渲的量。**单调递增、不清零**，
+  速率自己差分。
+- **独立弹幕层**：`ErikaDanmakuSession::create()` + `danmaku_layer(player, session)`。复用 erika 的
+  布局引擎、用 NSH Canvas 画，和视频的弹幕合成解耦（所以可以视频 24、弹幕 60，也省掉"为了弹幕
+  把视频重复合成到 60"）。两条路**别同时开**：用独立层就 `danmaku().set_enabled(false)`。
+- **Android 平台**（`src/android/`）：`SurfaceView` + `SurfaceHolder.Callback` → `ANativeWindow` →
+  `ViewSource::attach_surface`；erika 自己建 Vulkan swapchain 直接画进窗口。`NativeWindow` 是显式
+  引用计数（命令是异步的，发命令时要再 acquire 一份，否则 `surfaceDestroyed` 先到就是悬空指针）。
+  `PlatformComponents` 在 Android 上来自 `nsh`（`nsh-platform-android`，crate 名就叫 `nsh`）。
+- Android 上 `register()` 顺手把 panic 接到 logcat（tag `nsh`）：app 的 stderr 是 `/dev/null`，
+  不接就只剩一句 "native component panicked"，既没有原因也没有位置。
+- **打包依赖脚本** `scripts/prepare-android-deps.sh`：`libnsh.so` 有一条 `DT_NEEDED libc++_shared.so`，
+  而它不是系统库、nsh 只把 `lib/<abi>/libnsh.so` 写进 APK —— 结果 `System.loadLibrary("nsh")` 在动态
+  链接阶段就失败、App 无日志秒退。脚本从 NDK 取这颗 .so 包成一个 AAR（`nsh.json` 的
+  `android.libraries` 声明它），`verify` 子命令用 `llvm-readelf` + APK 内容检查 `DT_NEEDED` 有没有人兑付。
+  另外：demo 打包进 `libc++_shared.so` 后 `examples/nsh_erika_demo/.gitignore` 排掉 `vendor/`。
+- **上游跟随 `main`**：liberika 从 tag `v0.3.8` 换成 `branch = "main"`（Android 的
+  `PlatformSurface::Wgpu` / `resize_surface` / `PresenterStats` 的帧数还没发 tag），
+  `[patch.crates-io]` 的 `wgpu-hal` 同步改 `main`。`Cargo.lock` 记的是真实 commit，所以跟上不漂；
+  上游发包后换回 tag。
+
+### 修复
+
+- **变帧率时的错拍**：`Tick` 存的是"下一次该到点的**计划时刻**"（相位累加），不是"距上次干活多久"。
+  所以 24fps 落在 60Hz 宿主上是 3:2 交替，而不是被循环网格向上取整成 20fps（曾经踩过：每帧固定
+  停 3 个 vsync）；`set_every` 保留相位，切换档位时也不会"立刻挤出一帧"把相位锚到随机时刻
+  （实测那种锚法会把 paint 从 60 打到 35 并持续好几秒）。
+- **60Hz 输出 vs 60Hz 宿主的拍频**：`pump_frame` 用宿主上屏计数（`FrameSlot::painted`，`mark_taken`
+  只在真的换了新帧时 +1，电平语义）做背压 + **相位伺服** —— 撞到"上一帧还在飞"就把下一拍推后
+  3ms，但**照常发帧**。是修正而不是等待：纯等待会跟着宿主一起卡在"合成器慢一拍"的坏稳定点上，
+  而且曾经真的死锁过（边沿上报 + 引擎停发 = 再也收不到回报）。
+- 出帧尺寸加了**上限**（按比例整体收进 1920×1080，保住宽高比）：大窗口 / 4K 下把渲染结果铺进
+  **线性** dma-buf 是整条链路里最贵的一段。
+
+### 文档
+
+- README 重写：三条要点改成"引擎自驱 / 输出帧率 / 三平台出帧路径"，补 Android 一节（打包前置、
+  元素比例、无帧载荷）和 `frame_rate`；依赖示例跟上 nsh 0.8。
+- `docs/api.md` / `docs/linux.md` / `docs/windows.md` 跟进推模型（删掉"宿主置要画面旗标 / 保活泵 /
+  16ms 泵"那套说法）、补 `frame_rate` / `frame_counters` / 出帧尺寸上限 / Android 一列；
+  `docs/linux.md` 的 `[patch.crates-io]` 示例从 `tag = "v0.3.7"` 改成 `branch = "main"`。
+- 清掉 `Fps45` 的残留注释（枚举里只有 `Auto` / `Fps30` / `Fps60`，`45` 早就不在解析表里了）。
+- demo 的控制条加了**输出帧率**按钮（`Auto → 30 → 60` 循环，`NSH_ERIKA_FRAME_RATE` 可指定初始档）
+  和每秒一次的 `frame_counters()` 读数；独立弹幕层也接进了示例。
+
 ## [0.3.1] - 2026-12-01
 
 **Linux 的引擎改成进程常驻，修掉反复进出播放页的资源泄漏。**

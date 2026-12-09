@@ -49,7 +49,7 @@ sudo apt install build-essential pkg-config meson ninja-build patch curl \
 
 ## 2. 两个"补丁前置"（这是 Linux 唯一麻烦的地方）
 
-erika v0.3.7 在 Linux 上有两样东西**上游没发给外部消费者**，必须自己备：
+erika 在 Linux 上有两样东西**上游没发给外部消费者**，必须自己备：
 
 | 前置 | 为什么必须 | 怎么备 |
 | --- | --- | --- |
@@ -63,13 +63,13 @@ Cargo **不会**把依赖仓库里的 `[patch.crates-io]` 传下来，所以每�
 
 ```toml
 [dependencies]
-erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.7", features = ["wgpu"] }
+erika = { git = "https://github.com/AimesSoft/liberika", branch = "main", features = ["wgpu"] }
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.7" }
+wgpu-hal = { git = "https://github.com/AimesSoft/liberika", branch = "main" }
 ```
 
-- **两个 tag 必须一致**：HAL 和引擎来自同一个 commit，否则可能对不上。
+- **两个来源必须一致**（同 tag 或同 branch）：HAL 和引擎来自同一个 commit，否则可能对不上。
 - ⚠️ **不要用 Cargo 的 `paths`（`.cargo/config.toml`）覆盖**。上游明确要求这一点，原因也很实在：
   `paths` 是"解析之后硬改源码位置"，会带一条
   `path override for crate wgpu-hal has altered the original list of dependencies` 警告，
@@ -180,13 +180,13 @@ TEST_DANMAKU=off TEST_VIDEO=/path/to/video.mkv nsh run      # 不挂弹幕（量
 **② 出帧节奏**（`NSH_ERIKA_TRACE=1`）：
 
 ```
-[nsh-erika] engine tick ≈100/s render=true has_media=true
-[nsh-erika] tick ≈60/s paint ≈60/s frames ≈60/s maxgap=17ms
+[nsh-erika] tick ≈60/s paint ≈60/s maxgap=17ms stalls=0 gaps[准=58 +1=2 +2=0 +3↑=0] export=1.2ms gdk=0.6ms busy=0.1/1.7ms
 ```
 
-- `paint == frames` → 引擎发多少、控件画多少，没丢；
-- 有弹幕时 `≈60/s`（弹幕每帧都在动），无弹幕时 `≈ 片源帧率`；
-- 暂停时**一行都不打印**（没有 tick 就没有请求，也不空转）。
+- `tick` = GTK 帧时钟每秒叫我们几次；`paint` = 真的换上屏幕了几次（引擎发的新帧数）；
+- `gaps[准/+1/+2/+3↑]` = 每两拍的间隔按"丢了几个刷新周期"分桶，`stalls` 是丢掉 ≥1 拍的总数；
+- 有弹幕时 `paint ≈ 输出帧率`（弹幕每帧都在动），无弹幕时 `≈ 片源帧率`；
+- 暂停时 `paint` 掉到 0（引擎不发布新帧），`tick` 照旧 —— 出帧节奏在引擎里，宿主只是取货。
 
 **③ 集成测试**（需要 GPU + `/dev/dri`）：
 
@@ -206,13 +206,13 @@ bash scripts/test-integration.sh --keep-going
 | --- | --- |
 | 需要两个补丁前置 | 见 §2，一步脚本；升级 erika 要重跑 |
 | 只能"拉"模式 | GTK4 没有 per-widget 原生窗口，Wayland 也不允许外来 subsurface，所以注入/直通两条路都不可行 |
-| 出帧跟着源帧率 | **默认**（`FrameRate::Auto`）控件按源的出帧节奏向引擎要帧（24fps 的片子就 24 次/秒），不再被 GTK 的 60Hz 帧时钟拖着走。也可以显式设成 30 / 60，见下面的规矩 |
-| 弹幕与视频同纹理 | 弹幕是画进同一张 dma-buf 的，所以**合成模式下弹幕帧率 = 输出帧率**。要 60 弹幕把 `FrameRate` 设成 `Fps60`（视频内容重复合成）；要"视频 24 + 弹幕 60"才需要独立宿主图层（未做） |
+| 出帧在引擎里 | 引擎自驱（推模型）：按 `FrameRate` 的节拍渲一帧、发布进帧槽，GTK 的帧时钟只取**最新**一帧，不判断节奏。`Auto`（默认）跟源（24fps 的片子就 24 次/秒），也可以显式设成 30 / 60，见下面的规矩 |
+| 弹幕与视频同纹理 | 弹幕是画进同一张 dma-buf 的，所以**合成模式下弹幕帧率 = 输出帧率**。要 60 弹幕把 `FrameRate` 设成 `Fps60`（视频内容重复合成）；要"视频 24 + 弹幕 60"用**独立弹幕层**（`danmaku_layer` + `ErikaDanmakuSession`，宿主侧 Canvas 画，和视频解耦） |
 | 4K 高帧率未实测 | dma-buf 路本来没有拷贝，风险主要在导出/提交开销 |
 
 ### 5.1 默认规矩：**按源的节奏出帧**
 
-这个策略现在是一个显式设置 [`FrameRate`](../src/core/frame_rate.rs)：
+这个策略现在是一个显式设置 [`FrameRate`](../src/core/schedule.rs)：
 
 - `Auto`（默认）：按源的出帧节奏；
 - `Fps30` / `Fps60`：固定目标节奏，覆盖源的节奏（合成模式下弹幕也跟着它走）。
@@ -226,22 +226,27 @@ bash scripts/test-integration.sh --keep-going
 所以**节流在引擎侧**，不在宿主侧：
 
 ```
-宿主每个 tick：更新几何（导出尺寸 / DPI）+ 置"要画面"旗标   ← 60Hz，很便宜
-引擎 pump_frame：frame_tick.due() 才渲染                    ← 周期 = FrameRate
-引擎主循环：Auto 时源的帧率估计变了 / 手动改设置时更新周期
+宿主每个 tick：更新几何（导出尺寸 / DPI）+ 从帧槽取最新一帧   ← 60Hz，很便宜
+引擎 pump_frame：schedule.frame_due() 到点才渲一帧并发布      ← 周期 = FrameRate
+引擎主循环：Auto 时容器声明变了 / 手动改设置时更新周期
 ```
 
-`Auto` 的周期由 `core/engine.rs::interval_for_source` 算（源间隔 × 0.95，夹在 16.7~50ms），
-`Fps30` / `Fps60` 直接取固定周期；机制是同一个文件里的 `Tick`。两件事不能改：
+`Auto` 的周期由 `core/schedule.rs::interval_for_source` 算（源间隔 × 0.95，夹在 16.7~50ms），
+`Fps30` / `Fps60` 直接取固定周期；机制是同一个文件里的 `Tick`。三件事不能改：
 
 1. **计划时间要累加**（`next += every`）。写成"从现实时刻重新起算"会从当前唤醒往上取整，
    41.7ms 落在 16.7ms 的网格上永远变成 50ms —— 24fps 被压成 20fps。
 2. **落后太多只补一次**（窗口被遮挡、机器卡一下之后不能爆发式补跑）。
 
-两条都有测试：`cargo test --lib tick_tests`。
+3. **60Hz 输出要和宿主的取帧对齐**：周期等于宿主刷新周期时两个等周期时钟会拍频，所以
+   `pump_frame` 用上屏计数（`FrameSlot::painted`）做背压 + 相位伺服 —— 撞到"上一帧还在飞"就把
+   下一拍推后 3ms，但**照常发帧**（只是修正相位，不是等待；纯等待会一起卡在坏稳定点上）。
 
-宿主是 60Hz 的帧时钟，它**不判断节奏**，只负责把几何送过去；渲不渲由引擎看一眼解码器的
-真实出帧计数决定。这样两个平台共用同一套节流，也不会出现"宿主和引擎各排一次程"互相拍频。
+都有测试：`cargo test --lib schedule`。
+
+宿主是 60Hz 的帧时钟，它**不判断节奏**，只负责把几何送过去、把最新一帧取走；渲不渲由引擎
+自己按节拍（+ 上屏计数的伺服）决定。这样三平台共用同一条出帧路径，也不会出现"宿主和引擎各排
+一次程"互相拍频。
 
 ## 6. 常见报错
 
