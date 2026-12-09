@@ -66,10 +66,37 @@ impl ErikaEngine {
         }
     }
 
+    /// 出帧一次（由 `run` 的帧节拍调用）。
+    ///
+    /// # 这是一台「相位伺服」，不是「等待」
+    ///
+    /// `FrameSlots::painted` 只在**宿主真的把新帧换到屏幕上**时才 +1（控件 tick / `draw` 里
+    /// 调 `mark_taken`）。所以 `painted == painted_at_publish` 的含义是
+    /// **上一帧还在飞、宿主还没接住**。
+    ///
+    /// 撞到这个状态时这里**不等待、也不跳过**，而是：
+    ///
+    /// 1. `frame_backoff()` 把下一拍往后推一点点（`NUDGE`）；
+    /// 2. **照常** `frame_advance()` + `render_now()`，也就是照常发一帧。
+    ///
+    /// 每命中一次就把相位往后挪 `NUDGE`，几拍之后发布时刻自然滑到「紧跟宿主取帧之后」，
+    /// 于是呈现和 vsync 对齐，不再拍频。这是把一个"跟两个等周期时钟较劲"的问题
+    /// 变成一个闭环控制问题 —— 有偏差就修，而不是靠算得准。
+    ///
+    /// ⚠️ 千万别把它"优化"成 `return None` 等取走：
+    ///
+    /// - 会**失去修正能力**：纯等待只是跟随宿主的节奏，一旦宿主落进"合成器慢一拍"的
+    ///   坏稳定点，引擎会跟着一起卡住（实测切帧率后永久不回，只有 seek 偶尔能碰回来）；
+    /// - 曾经真的**死锁**过：那时 `mark_taken` 的上报是边沿触发的（只有代数变化才报），
+    ///   引擎一停发就再也收不到回报。现在改成按"真的换了新帧"计数（电平上报已废弃），
+    ///   但"照常发布"依然是不死锁的最后一道保险。
+    ///
+    /// 实测数据与判据见 `dev_doc/frame-pacing.md`。
     pub(super) fn pump_frame(&mut self) -> Option<String> {
         if !self.can_show() {
+            // 没人能接这一帧（藏起来 / 控件没了 / Android 窗口摘了）：
+            // 帧节拍同时也是**音频泵**，所以这里不能直接 return，要泵一次音频再退。
             let time = self.presenter.media_time().as_secs_f64();
-            println!("只泵音频");
             if let Err(e) = self.presenter.render_tick(time) {
                 log::warn!("erika.video: 后台 render_tick 失败: {e}"); // 或做成边沿日志
             }
@@ -125,15 +152,6 @@ impl ErikaEngine {
                 use crate::core::source::FrameImage;
                 use std::sync::Arc;
                 self.frames.publish(Arc::new(FrameImage::Dmabuf(frame)));
-                static LAST: std::sync::Mutex<Option<std::time::Instant>> =
-                    std::sync::Mutex::new(None);
-                let now = std::time::Instant::now();
-                if let Some(last) = LAST.lock().unwrap().replace(now) {
-                    let gap = now.duration_since(last).as_secs_f64() * 1000.0;
-                    if gap < 12.0 || gap > 21.0 {
-                        eprintln!("[pub] gap={gap:.1}ms");
-                    }
-                }
                 let stats = self.presenter.stats();
                 self.frames
                     .set_counters(stats.decoded_video_frames, stats.rendered_video_frames);

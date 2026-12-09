@@ -227,27 +227,6 @@ impl FrameBinder {
                     probe.print(now);
                 }
             }
-            // ⚠️ TEMP-PROBE 2026-12-04「音频提前量 A/B」：相邻两拍间隔 ≥25ms 就算掉了一拍
-            // （33ms = 丢 1 拍，50/67ms = 丢 2~4 拍）。收尾时删除。
-            // 判据永远是 **eprintln**：`log::info!` 在 NSH 宿主里没有 logger，会被静默丢掉。
-            {
-                static LAST_TICK: std::sync::Mutex<Option<std::time::Instant>> =
-                    std::sync::Mutex::new(None);
-                let now = std::time::Instant::now();
-                let previous = LAST_TICK
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .replace(now);
-                let gap_ms = previous.map_or(0.0, |previous| {
-                    now.saturating_duration_since(previous).as_secs_f64() * 1000.0
-                });
-                if gap_ms >= 25.0 {
-                    let t_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |elapsed| elapsed.as_millis());
-                    eprintln!("[nsh-erika] 慢拍 t={t_ms} gap={gap_ms:.1}ms");
-                }
-            }
             gtk::glib::ControlFlow::Continue
         });
     }

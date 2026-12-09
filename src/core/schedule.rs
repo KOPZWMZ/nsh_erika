@@ -112,19 +112,15 @@ impl Schedule {
     }
     ///等待取帧的周期，对齐之后变回正常周期
     pub(super) fn frame_backoff(&mut self) {
-        self.frame.next = Instant::now() + Duration::from_millis(3)
+        self.frame.next += Duration::from_millis(3)
     }
     pub(super) fn frame_hold_audio(&mut self) {
-        self.frame.next = Instant::now() + AUDIO_MARGIN
+        self.frame.next += AUDIO_MARGIN
     }
-    /// 改帧周期：**重锚到下一个整拍**，绝不在改的瞬间挤出一帧。
-    ///
-    /// ⚠️ 不要直接调 `set_every`：它只改 `every`，`next` 可能已经过期，
-    /// 下一轮 `frame_due()` 会立刻为真 —— 换频率时就会出现"立刻渲一帧"的突发，
-    /// 相位随之锚到一个随机时刻（实测会导致 `paint` 从 60 掉到 35 左右并持续好几秒）。
+
     pub(super) fn set_frame(&mut self, every: Duration) {
         self.frame.set_every(every);
-        self.frame.mark(); // 或 frame_advance 的等价物
+        self.frame.mark(); 
     }
     pub(super) fn progress_due(&self) -> bool {
         self.progress.due_at(Instant::now() + EARLY)
@@ -220,7 +216,15 @@ pub enum FrameRate {
     Auto,
     /// 固定 30Hz。60Hz 宿主上正好每两拍一帧。
     Fps30,
-    /// 固定 60Hz。宿主合成器比 60 慢时会被它丢帧（帧槽是"最后写入者胜"）。
+    /// 固定 60Hz（一拍一帧）。
+    ///
+    /// 和 `Auto` / `Fps30` 不同，这一档的周期等于宿主刷新周期，两个等周期时钟会拍频，
+    /// 所以它**不能只靠定时器**：`pump_frame` 用宿主的取帧计数（`FrameSlot::painted`）
+    /// 做背压 + 相位伺服，撞到"上一帧还没被取走"就把下一拍推后一点，
+    /// 几拍后自然对齐到"紧跟宿主取帧之后"。
+    ///
+    /// 实测：稳态 `paint ≈ 60/s`、`stalls ≈ 0`、`presented ≈ 60/s`；
+    /// 6.4M 物理像素的窗口下受填充预算限制会掉到 ~50/s（见 dev_doc/frame-pacing.md）。
     Fps60,
 }
 

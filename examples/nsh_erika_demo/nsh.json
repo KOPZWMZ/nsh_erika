@@ -2,5 +2,10 @@
     "id": "com.example.nsh_erika_demo",
     "name": "nsh_erika_demo",
     "rust": ".",
-    "root": "App"
+    "root": "App",
+    "android": {
+        "libraries": [
+            "vendor/libcxx-shared.aar"
+        ]
+    }
 }

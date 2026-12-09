@@ -235,12 +235,16 @@ impl ErikaEngine {
     }
     /// 现在该不该渲这一帧。
     ///
-    /// 三件事全都要成立：
+    /// 两件事都要成立：
     /// 1. 本机有出帧路径（`video_unavailable` 是 latch，坏了就永远不再试）；
-    /// 2. 有地方画（平台事实：控件接货 / 窗口挂着）—— **Linux 没有这一条**；
-    /// 3. 这块地方现在看得见（宿主声明，见 `Canvas::visible`）。
+    /// 2. 有地方画（平台事实：Windows 控件接货 / Android 窗口挂着）—— **Linux 没有这一条**。
     ///
-    /// **节奏不在这里**：多久渲一次永远由 `schedule.frame_due()` 决定。
+    /// 刻意**没有**"可见性"这一条：最小化就不渲的收益（省带宽）抵不过要接 toplevel
+    /// 可见性信号的成本，而且视频播放器最小化通常正是要听声音。藏起来之后引擎仍然
+    /// 按 `AUDIO_MARGIN` 泵音频（见 `pump_frame` 的 else 分支）。
+    ///
+    /// **节奏不在这里**：多久渲一次由 `schedule.frame_due()` + 消费背压共同决定
+    /// （见 `pump_frame` 的文档）。
     fn can_show(&self) -> bool {
         if self.video_unavailable {
             return false;
