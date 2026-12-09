@@ -78,7 +78,7 @@
 //! Android 没窗口)会**同时**没有画面和声音。
 //!
 //! **别**改用上游的 `audio_only_tick()`:它会挂起视频解码,恢复时是一次真
-//! seek + flush 音频环,窗口可见性一抖就是连续爆音(dev_doc §7 有完整的日志链)。
+//! seek + flush 音频环,窗口可见性一抖就是连续爆音。
 
 use crate::core::cmd::{ErikaCmd, PlaybackCmd, SettingsCmd, SubtitleCmd};
 

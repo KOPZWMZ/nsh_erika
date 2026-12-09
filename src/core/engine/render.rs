@@ -19,7 +19,7 @@
 //! ⚠️ 但**别**换成上游的 `PresenterRuntime::audio_only_tick()`:它会
 //! `set_video_decode_suspended(true)`,而恢复时 `set_video_decode_suspended(false)` 是
 //! **一次真 seek**(退关键帧 + preroll + flush 音频环,实测 200–300ms、丢几十帧)。
-//! 窗口可见性抖动时它和"要不要出帧"互相触发,就是连续爆音(见 dev_doc §7)。
+//! 窗口可见性抖动时它和"要不要出帧"互相触发,就是连续爆音。
 //!
 //! 失败时把文案写进状态（`ErikaStatus::error`）并**之后不再尝试**（`video_unavailable`），
 //! 上一张继续显示。**要不要换别的播放实现由调用者决定** —— 这个库只负责上报。
@@ -158,14 +158,14 @@ impl ErikaEngine {
                 None
             }
             Ok(None) => None, // 暂停/无新帧：保留上一张
-            // 没有兜底路径（见 dev_doc §8）：记下来，之后不再尝试导出，
+            // 没有兜底路径：记下来，之后不再尝试导出，
             // 由调用者决定怎么办（这个库只上报）。
             Err(e) => self.latch_video_unavailable(format!("dma-buf 导出失败: {e}")),
         }
         // Windows：没有 `export_frame_dmabuf` 那种"交出一帧"的接口（d3d11 不实现
         // `export_frame_texture`），走 erika 给 Flutter 准备的那条出口：attach 一次
         // surface → 每轮 `render_tick` 让 erika 渲染并发布一张 `MISC_SHARED` 快照 →
-        // 把快照的引用包成 `FrameImage::SharedTexture`。见 dev_doc §5.7.1。
+        // 把快照的引用包成 `FrameImage::SharedTexture`（上游 d3d11 没有通用导出接口）。
         #[cfg(target_os = "windows")]
         {
             if let Some(reason) = self.ensure_win_surface(width, height, scale) {

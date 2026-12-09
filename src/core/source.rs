@@ -11,7 +11,7 @@
 //! 会话创建时登记、销毁时摘表。本文件只负责"帧这一侧长什么样"。
 //!
 //! **每个平台一条出帧路径**：Linux 是 erika 导出的线性 dma-buf，没有 CPU 回读兜底 ——
-//! 宿主（GTK/GSK）导不进来就没画面（见 `dev_doc/nsh-erika-status.md` §8）。
+//! 宿主（GTK/GSK）导不进来就没画面 —— 这个库不提供任何 CPU 回读兜底。
 //!
 //! ## 帧载荷：`FrameImage`
 //!
@@ -21,8 +21,8 @@
 //!
 //! - Linux：`Dmabuf(erika::DmabufFrame)`，即 `export_frame_dmabuf` 的产物（一个 fd +
 //!   stride/offset/尺寸）；
-//! - Windows：`SharedTexture`，erika 发布的 D3D11 共享纹理（`*mut c_void` 的 `IUnknown`，
-//!   见 `dev_doc/nsh-erika-architecture.md` §5.7.1）。
+//! - Windows：`SharedTexture`，erika 发布的 D3D11 共享纹理（`*mut c_void` 的 `IUnknown`）——
+//!   d3d11 渲染器没有 `export_frame_texture`，只能借它给 Flutter 准备的那条出口。
 //!
 //! 控件侧按平台各取各的（Linux 在 `linux/frames.rs` 里 `as_dmabuf()` → `GdkDmabufTexture`）。
 //!
@@ -47,7 +47,8 @@ use crate::core::engine::ErikaEngine;
 /// - Linux：erika `export_frame_dmabuf` 导出的线性 dma-buf（一个 fd）；
 /// - Windows：erika 的 D3D11 共享纹理（`IUnknown`，`GetSharedengine` 后可被宿主 device 打开）。
 ///
-/// 见 dev_doc `nsh-erika-architecture.md` §5.7.1（Windows 为什么走这条）。
+/// Windows 走共享纹理，是因为上游 d3d11 渲染器没有 `export_frame_texture`
+/// （见 `windows/native_view.rs`）。
 pub enum FrameImage {
     /// erika 导出的线性 dma-buf（`export_frame_dmabuf` 的产物，四平面打包成一块，
     /// 按 `stride` 分行、`offset` 起头）。

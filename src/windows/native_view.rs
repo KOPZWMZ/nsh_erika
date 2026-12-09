@@ -7,7 +7,7 @@
 //! | 宿主给什么 | 交一个 `gtk::Widget` 上去 | 每帧调 `draw(&ID2D1DeviceContext, size)` |
 //! | 一帧从哪来 | erika 导出线性 dma-buf | erika 发布 `MISC_SHARED` 快照 |
 //! | 怎么上屏 | `GdkDmabufTexture` 贴到 `gtk::Picture` | `OpenSharedResource` → `CreateBitmapFromDxgiSurface` → `DrawBitmap` |
-//! | 谁驱动 | GTK frame clock 的 tick（**它要帧**） | **引擎自驱**：本文件只接货 + 呈现 |
+//! | 谁驱动 | GTK frame clock 的 tick（**只取货**） | **引擎自驱**：本文件只接货 + 呈现 |
 //!
 //! ## 一帧的路径
 //!
@@ -30,8 +30,8 @@
 //! erika 的 d3d11 渲染器**没有** `export_frame_texture`（那是 Metal / Linux Vulkan 才有的
 //! 通用导出接口），所以 Windows 只能借它给 Flutter 准备的那条出口。整条链是 GPU→GPU、
 //! 不过 CPU；代价是上游为了交出一张"不可变 + GPU 完成态"的图，每帧多做一次
-//! `CopyResource` + 一次 `wait_for_gpu`。细节与后续可选的上游改法见
-//! dev_doc `nsh-erika-architecture.md` §5.7.1。
+//! `CopyResource` + 一次 `wait_for_gpu`。可选的上游改法（`_NTHANDLE` + fence）见
+//! `docs/api.md`「已知限制」。
 
 use nsh_core::JsonValue;
 use nsh_platform_windows::{

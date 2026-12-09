@@ -1,9 +1,9 @@
-//! 帧源 → 自定义 `GtkWidget` 的纹理槽：tick 回调里请求帧、导入 dma-buf、交给 widget 重绘。
+//! 帧源 → 自定义 `GtkWidget` 的纹理槽：tick 回调里从帧槽取最新一帧、导入 dma-buf、交给 widget 重绘。
 //!
 //! 这是唯一"每个 tick 都在跑"的地方（纹理换入 + 诊断探针）。
 //!
 //! 出帧**只有一条路**：erika 导出线性 dma-buf，这里用 `GdkDmabufTexture` 导入。
-//! 没有 CPU 回读兜底（见 dev_doc §8），导不进来就没有画面。
+//! 没有 CPU 回读兜底，导不进来就没有画面。
 //!
 //! 这里只维护"当前 `GdkTexture`"（[`TextureSlot`]），怎么画由
 //! `native_view.rs` 的 `ErikaSurface::draw` 决定 —— 一个 widget / 一个 snapshot。

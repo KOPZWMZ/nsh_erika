@@ -69,10 +69,11 @@
 //! 引擎线程 `attach_surface(FlutterTexture{尺寸})` 一次，之后每轮 `render_tick` 让 erika
 //! 渲染进离屏面并发布一张 `MISC_SHARED` 快照；控件在 `draw(&ID2D1DeviceContext, size)` 里
 //! `OpenSharedResource` 打开同一块显存 → `CreateBitmapFromDxgiSurface` → `DrawBitmap`。
-//! 整条链不过 CPU（代价是上游每帧一次 `CopyResource` + 一次 GPU 同步等待，见 dev_doc §5.7.1）。
+//! 整条链不过 CPU（代价是上游为了交出一张"不可变 + GPU 完成态"的图，每帧多做一次
+//! `CopyResource` + 一次 `wait_for_gpu`）。
 //!
 //! **每个平台只有一条路**：没有 CPU 回读兜底（`capture_frame_rgba` 是截图 API，按设计不启动
-//! 音频、也不计入渲染帧，见 dev_doc §8）。宿主导不进来就没有画面。
+//! 音频、也不计入渲染帧）。宿主导不进来就没有画面。
 //!
 //! 导出 / 导入 / 拿不到共享纹理时，原因会写进 [`ErikaStatus::error`](crate::state::ErikaStatus)（`player.status().error` /
 //! [`ErikaPlayer::last_error`]）并且**之后不再尝试**。这个库只负责**上报** —— 要不要换实现、
