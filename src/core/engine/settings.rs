@@ -25,13 +25,6 @@ impl ErikaEngine {
             // set_volume / set_muted 都没有失败路径（`AudioOutputBackend::set_volume` 返回 ()）
             SettingsCmd::Volume(v) => self.presenter.set_volume(v),
             SettingsCmd::Muted(on) => self.presenter.set_muted(on),
-            // 输出帧率只动引擎自己的 `Schedule::frame`（下一轮 `run` 就会用新周期），
-            // 不碰 presenter / 解码器。
-            SettingsCmd::FrameRate(rate) => {
-                self.frame_rate = rate;
-                self.schedule.set_frame(self.frame_period());
-                self.refresh_frame(ctx);
-            }
             SettingsCmd::AudioTrack(id) => {
                 self.control(ctx, "select_audio_track", move |p| p.select_audio_track(id))
             }

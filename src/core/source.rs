@@ -501,8 +501,7 @@ impl ViewSource {
     /// 用它而不用普通定时器的理由见 `dev_doc/frame-pacing.md` §13.8。
     #[cfg(target_os = "android")]
     pub(crate) fn vsync_tick(&self) {
-        use crate::core::cmd::CanvasCmd;
-        let _ = self.engine.send_cmd(ErikaCmd::Canvas(CanvasCmd::Vsync));
+        let _ = self.engine.send_cmd(ErikaCmd::DisplayTick);
     }
 
     /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）。

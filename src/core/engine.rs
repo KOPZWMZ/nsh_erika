@@ -21,7 +21,7 @@ use crate::core::listener::ErikaEvent;
 use crate::core::player::{
     DanmakuDensity, DanmakuFilter, DanmakuPaint, DanmakuPlacement, DanmakuText, SubtitleSnapshot,
 };
-use crate::core::schedule::{FrameRate, Schedule, frame_interval};
+use crate::core::schedule::Schedule;
 use crate::core::source::{Canvas, FrameSlot};
 use crate::danmaku::DanmakuSnapshot;
 use crate::state::{ErikaProgress, ErikaStatus};
@@ -59,10 +59,7 @@ pub(crate) struct ErikaEngine {
     /// 也就不需要额外的"已报告"标记。原因只进日志和 `error`，不留在字段里。
     video_unavailable: bool,
 
-    /// 输出帧率目标。`SettingsCmd::FrameRate` 改它，`frame_interval` 读它。
-    frame_rate: FrameRate,
     schedule: Schedule,
-    painted_at_publish: u64,
     /// Windows：presenter 上当前挂着的出图面尺寸 `(宽, 高, DPI 缩放)`。
     ///
     /// Windows 没有"导出一帧"的接口，必须**先 attach 一个 `FlutterTexture` surface**，
@@ -100,13 +97,8 @@ impl ErikaEngine {
     pub(crate) fn new(frames: Arc<FrameSlot>, canvas: Canvas) -> Self {
         let presenter = new_presenter().unwrap_or_else(|e| panic!("{e}"));
         let player_events = presenter.player().subscribe();
-        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
-        let mut schedule = Schedule::new();
-        // Android：唤醒源**就是** vsync（唯一有真网格的平台，见 `Schedule::set_vsync_driven`）。
-        #[cfg(target_os = "android")]
-        {
-            schedule.set_vsync_driven(true);
-        }
+
+        let schedule = Schedule::new();
         Self {
             presenter,
             frames,
@@ -116,9 +108,7 @@ impl ErikaEngine {
             video_unavailable: false,
             source_interval: None,
             content_index: None,
-            frame_rate: FrameRate::Auto,
             schedule,
-            painted_at_publish: 0,
             #[cfg(any(target_os = "windows", target_os = "android"))]
             surface_metrics: None,
             #[cfg(target_os = "android")]
@@ -150,6 +140,7 @@ impl ErikaEngine {
                     self.fail(ctx, message);
                 }
             }
+            ErikaCmd::DisplayTick => return true,
         }
         self.publish(ctx);
 
@@ -203,7 +194,6 @@ impl ErikaEngine {
             ),
             volume: self.presenter.volume() as f32,
             muted: self.presenter.muted(),
-            frame_rate: self.frame_rate,
             danmaku: {
                 let config = self.presenter.danmaku_config().cloned().unwrap_or_default();
                 // 样式分组:读侧与写侧共用同一批类型(`player/danmaku.rs` 的分组表)。
@@ -255,11 +245,6 @@ impl ErikaEngine {
         // 少了这一句,进度条会一直停在旧位置。
         self.publish_progress(ctx);
     }
-    /// "到点"之后还要再等多久才开拍（只有 Android 的 vsync 模式用）。
-    ///
-    /// 作用：把"解码器晚几毫秒交帧"这件事吸收掉。取值原则：小于**半个 vsync 格**
-    /// （16.65/2 ≈ 8ms），否则会白白多等一格；又要大于解码侧的正常抖动（~2ms）。
-    const CONTENT_BIAS: Duration = Duration::from_millis(5);
 
     /// 现在该不该渲这一帧。
     ///
@@ -287,9 +272,7 @@ impl ErikaEngine {
         }
         true
     }
-    fn frame_period(&self) -> Duration {
-        frame_interval(self.frame_rate, self.source_interval)
-    }
+
     /// 该渲一帧了没有 —— 按**内容自己的帧序号**判（只有 Android 的 vsync 模式用它）。
     ///
     /// 做法：把媒体时间切成 `frame_period()` 一格一格的"内容帧区间"，
@@ -316,7 +299,7 @@ impl ErikaEngine {
         }
         // 越过"这一格的 pts + 余量"才交：余量把"解码器晚几毫秒"吸收掉，
         // 保证 erika 拿到的是 `Present` 而不是"拿保留帧重复提交"。
-        let due_at = Duration::from_nanos((index * slot) as u64) + Self::CONTENT_BIAS;
+        let due_at = Duration::from_nanos((index * slot) as u64);
         if media < due_at {
             return false;
         }
@@ -357,7 +340,6 @@ impl ErikaEngine {
                     }
                     if self.source_interval.is_none() {
                         self.source_interval = info.interval;
-                        self.schedule.set_frame(self.frame_period());
                     }
                 } // 不带 Vec
                 Ok(PlayerEvent::TrackSelectionChanged(selection)) => {
@@ -389,11 +371,7 @@ impl ActorCore for ErikaEngine {
 impl ThreadActor for ErikaEngine {
     fn run(mut self, mut ctx: ActorContext<Self>) {
         loop {
-            // 唤醒源：配置了 `NSH_ERIKA_VSYNC_TICK` 就只有 vsync 叫醒（没有定时器兜底）。
-            // 被叫醒之后干的事和别的平台一模一样：`frame_due()` 到点就出帧。
-            let driven_now = self.schedule.is_vsync_driven();
-
-            let next_wait = self.schedule.next_wait(driven_now);
+            let next_wait = self.schedule.next_wait();
             // 睡到"下一个 deadline"或者"来命令"为止；醒来把命令处理掉，并**顺手排空已经积压的**。
             let render = match ctx.recv_cmd_timeout(next_wait) {
                 Ok(cmd) => self.on_cmd(cmd, &mut ctx),
@@ -404,25 +382,7 @@ impl ThreadActor for ErikaEngine {
             let playing = self.presenter.is_playing() && self.presenter.player().has_open_media();
 
             // 1) 出帧
-            //
-            // - Android（vsync 驱动）：**显示器叫醒的这一格**上问一句"内容到点了吗"，
-            //   判据是**媒体时间**（[`Self::content_due`]），不是墙钟；
-            // - 没有画布（音频也要泵）：仍然按墙钟的软 deadline 叫 `pump_frame`，
-            //   它会走"只泵音频"那条分支；
-            // - 其它平台：`frame_due()` 的软 deadline（那边没人敲门，只能自己数时间）。
-            let should_render = if driven_now && self.can_show() {
-                #[cfg(target_os = "android")]
-                {
-                    render && self.content_due()
-                }
-                #[cfg(not(target_os = "android"))]
-                {
-                    render
-                }
-            } else {
-                self.schedule.frame_due()
-            };
-            if should_render {
+            if render && self.content_due() {
                 if let Some(reason) = self.pump_frame() {
                     self.fail(&ctx, reason);
                 }

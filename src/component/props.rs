@@ -1,41 +1,9 @@
 use nsh_core::prelude::*;
 
-use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
-
 use super::command::{CommandRequest, dispatch};
 use super::media::MediaSource;
 use crate::ErikaPlayer;
-use crate::core::schedule::FrameRate;
 
-/// `FrameRate` 要能作为 native component 的 prop 跨到 JS/TSX：
-/// TS 侧是 `"auto" | 30 | 60`，字符串和数字都接受。
-impl JsValue for FrameRate {
-    fn ts_type(_types: &mut TsTypes) -> String {
-        "\"auto\" | 30 |  60".into()
-    }
-
-    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
-        if let Some(text) = value.as_string() {
-            return text.parse().map_err(|_| value.expected("auto, 30, 60"));
-        }
-        if let Some(hz) = value.as_number() {
-            return match hz {
-                hz if hz == 30.0 => Ok(Self::Fps30),
-                hz if hz == 60.0 => Ok(Self::Fps60),
-                _ => Err(value.expected("auto, 30, 60")),
-            };
-        }
-        Err(value.expected("auto, 30, 60"))
-    }
-
-    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
-        match self {
-            Self::Auto => Ok(JsOwned::new(host, host.new_string("auto")?)),
-            Self::Fps30 => Ok(JsOwned::new(host, host.new_number(30.0))),
-            Self::Fps60 => Ok(JsOwned::new(host, host.new_number(60.0))),
-        }
-    }
-}
 /// 画面的 props。
 ///
 /// **引擎由组件创建**（一次性、同步），失败就渲染错误界面。
@@ -83,11 +51,7 @@ pub struct ErikaVideoProps {
     /// 倍速（> 0；非法值会被 `set_rate` 丢掉）。不写 = 不干预。
     #[prop(default)]
     pub rate: Prop<Option<f64>>,
-    /// 输出帧率目标。不写 = 不干预（引擎默认 `Auto`，跟视频源）。
-    ///
-    /// 合成模式下弹幕帧率 = 输出帧率：要 60 弹幕就写 `FrameRate::Fps60`。
-    #[prop(default)]
-    pub frame_rate: Prop<Option<FrameRate>>,
+
     /// 纯命令（一次性动作）：`seek` / 弹幕开关 / 选轨 / 加减弹幕轨…
     ///
     /// 每次动作都要新建一个 [`CommandRequest`](crate::simple::CommandRequest)（它带自增 token），所以"同一个位置连点两次"
@@ -108,9 +72,6 @@ impl ErikaVideoProps {
         }
         if let Some(rate) = self.rate.get_untracked() {
             player.set_rate(rate)
-        }
-        if let Some(frame_rate) = self.frame_rate.get_untracked() {
-            player.set_frame_rate(frame_rate)
         }
     }
     /// 把 props 变成命令。**只调用一次**（每调一次就重新登记一遍 effect）。
@@ -162,14 +123,7 @@ impl ErikaVideoProps {
                 }
             }
         });
-        effect({
-            let p = player.clone();
-            move || {
-                if let Some(frame_rate) = self.frame_rate.get() {
-                    p.set_frame_rate(frame_rate)
-                }
-            }
-        });
+
         // 纯命令放最后：前面几条 effect 已经把 open / 设置类入了队，命令看到的是同一个顺序。
         effect({
             let p = player.clone();

@@ -35,7 +35,6 @@ use std::time::Duration;
 use erika::MediaRequest;
 
 use crate::core::player::{SubtitlePlacement, SubtitleTextStyle};
-use crate::core::schedule::FrameRate;
 use erika::danmaku::DanmakuLayoutConfig;
 #[cfg(feature = "escape-hatch")]
 use erika::presenter::PresenterRuntime;
@@ -63,6 +62,7 @@ pub(crate) enum ErikaCmd {
     Danmaku(DanmakuCmd),
     /// 字幕样式(外观 / 版面)与延迟:同样是整包只在 presenter 上。
     Subtitle(SubtitleCmd),
+    DisplayTick,
     /// 渲染握手:动的是引擎自己的出帧路径和帧槽,和媒体无关。
     #[cfg(target_os = "android")]
     Canvas(CanvasCmd),
@@ -110,8 +110,6 @@ pub(crate) enum SettingsCmd {
     Volume(f64),
     /// 静音:只把**输出**压到 0,**不改变**记住的音量值(取消静音即恢复)。
     Muted(bool),
-    /// 输出帧率目标(`Auto` 跟源 / 30 / 60)。只动引擎的 `Schedule::frame`,不动解码侧。
-    FrameRate(FrameRate),
     /// 选音轨(`None` = 关掉音频):presenter 会先 quiesce 再 flush 音频环。
     AudioTrack(Option<i64>),
     /// 选字幕轨(`None` = 关字幕):同上,会 flush 音频环。
@@ -198,9 +196,4 @@ pub(crate) enum CanvasCmd {
     /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）——`detach_surface`，
     /// 之后不再出帧，但音频照常泵（`render_tick` 没有 surface 时是安全的：它只跳过绘制）。
     DetachSurface,
-    /// Android：**一格 vsync 到了**（`NSH_ERIKA_VSYNC_TICK=1` 时才有）。
-    ///
-    /// 它是**唤醒源**，不是"要一帧"：引擎醒来看一眼 `schedule.frame_due()`，到点才出帧，
-    /// 没到点就什么都不做。这样"什么时候可以上屏"由显示器的网格给，而不是我们自己算。
-    Vsync,
 }

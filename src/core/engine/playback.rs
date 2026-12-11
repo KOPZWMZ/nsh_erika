@@ -26,19 +26,7 @@ impl ErikaEngine {
             PlaybackCmd::Seek(pos) => self.seek(pos, ctx),
         }
         // 命令改变了内容起点 —— 立刻重画一帧是**必须**的（否则 seek 之后要等下一拍才见到新画面）。
-        //
-        // 但 vsync 驱动时**不要在这里渲**：那样会 off-grid 提交一次，紧接着下一个
-        // vsync tick 的重锚又提交一次 —— seek 之后一格里两次提交，正是那段"乱"的来源。
-        // 把媒体时间 deadline 作废即可：下一个 tick 会重锚并渲一帧（≤16.7ms 后，仍在格上）。
-        #[cfg(target_os = "android")]
-        if self.schedule.is_vsync_driven() {
-            self.content_index = None;
-        } else {
-            self.refresh_frame(ctx);
-        }
-        #[cfg(not(target_os = "android"))]
-        self.refresh_frame(ctx);
-        self.schedule.frame_clamp();
+        self.content_index = None;
     }
 
     fn open(&mut self, req: MediaRequest, ctx: &ActorContext<Self>) {
@@ -80,7 +68,6 @@ impl ErikaEngine {
                 self.source_interval = info.interval.or(
                     if info.has_video { None } else { Some(SLOWEST) }, // 纯音频：别按 60Hz 空跑
                 );
-                self.schedule.set_frame(self.frame_period());
             }
             Err(e) => {
                 // 锁外阻塞

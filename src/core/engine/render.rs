@@ -63,9 +63,6 @@ impl ErikaEngine {
                 self.detach_android_surface();
                 false
             }
-            // 一格 vsync：**什么都不做**就是全部语义。它只是把 `run` 从 sleep 里叫醒，
-            // 醒来之后那套 `frame_due() → pump_frame()` 照旧。真正的活一点没搬。
-            CanvasCmd::Vsync => true,
         }
     }
 
@@ -103,17 +100,10 @@ impl ErikaEngine {
             if let Err(e) = self.presenter.render_tick(time) {
                 log::warn!("erika.video: 后台 render_tick 失败: {e}"); // 或做成边沿日志
             }
-            self.schedule.frame_hold_audio();
+
             return None;
         }
-        let now_painted = self.frames.painted();
-        if now_painted == self.painted_at_publish {
-            self.schedule.frame_backoff();
-        }
-        self.schedule.frame_advance();
-        let out = self.render_now();
-        self.painted_at_publish = now_painted;
-        out
+        self.render_now()
     }
     pub(super) fn refresh_frame(&mut self, ctx: &ActorContext<Self>) {
         if let Some(reason) = self.render_now() {

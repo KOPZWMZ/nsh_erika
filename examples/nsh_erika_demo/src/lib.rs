@@ -397,7 +397,7 @@ pub fn ExternalPage() -> impl IntoElement {
     };
     // 输出帧率：Auto → 30 → 60 → Auto 循环。初始值可以被 `NSH_ERIKA_FRAME_RATE` 覆盖（方便 A/B）。
     let frame_rate = signal(test_frame_rate());
-    player.set_frame_rate(frame_rate.get());
+
     eprintln!("[demo] 输出帧率 = {}", frame_rate.get());
     eprintln!("[demo] ExternalPage 挂载：{}", Snapshot::now().line());
     cleanup(move || eprintln!("[demo] ExternalPage 卸载：引擎应该开始销毁"));
@@ -559,7 +559,7 @@ pub fn ExternalPage() -> impl IntoElement {
                 FrameRate::Fps30 => FrameRate::Fps60,
                 FrameRate::Fps60 => FrameRate::Auto,
             };
-            player.set_frame_rate(next);
+
             frame_rate.set(next);
             eprintln!("[demo] 输出帧率 → {next}");
         }
@@ -602,7 +602,12 @@ pub fn ExternalPage() -> impl IntoElement {
                     "上屏 {presented:.1}/s · 解码 {decoded:.1}/s · 白渲 {wasted:.1}/s"
                 ));
             }
-            last.set(Some((counters.presented, counters.decoded, counters.rendered, now)));
+            last.set(Some((
+                counters.presented,
+                counters.decoded,
+                counters.rendered,
+                now,
+            )));
         }
     }));
 

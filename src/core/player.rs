@@ -84,7 +84,6 @@ use crate::core::cmd::{ErikaCmd, PlaybackCmd, SettingsCmd, SubtitleCmd};
 
 use crate::core::engine::ErikaEngine;
 use crate::core::registry::resolve;
-use crate::core::schedule::FrameRate;
 use crate::core::session::{ErikaSession, RESIDENT_SESSION};
 
 use crate::core::source::FrameCounters;
@@ -165,10 +164,6 @@ pub struct ErikaStatus {
     pub volume: f32,
     /// 静音。**不改** `volume`：上游 `set_muted` 只把输出压到 0。
     pub muted: bool,
-    /// 输出帧率目标（`Auto` / `Fps30` / `Fps60`）。
-    ///
-    /// 合成模式下**弹幕帧率 = 输出帧率**：要 60 弹幕就设 `Fps60`，`Auto` 会跟视频源。
-    pub frame_rate: FrameRate,
     /// 弹幕面板的初始化值（应用猜不到"实际生效的是什么"）。
     pub danmaku: DanmakuSnapshot,
     /// 字幕面板的初始化值（同上）。
@@ -472,25 +467,6 @@ impl ErikaPlayer {
         self.player.playback_snapshot().clock.rate()
     }
 
-    /// 设置**输出帧率目标**。
-    ///
-    /// - [`FrameRate::Auto`]：跟视频源（按解码器的实际出帧节奏；24fps 的片子就 24）；
-    /// - [`FrameRate::Fps30`] / [`FrameRate::Fps60`]：固定目标节奏。
-    ///
-    /// 合成模式下**弹幕帧率 = 输出帧率**：要 60 弹幕请选 `Fps60`；`Auto` 会让弹幕
-    /// 跟视频源。要"视频 24 + 弹幕 60"得用独立弹幕层，不是这个设置能表达的。
-    ///
-    /// 这是单向命令：失败/延迟见 [`status`](Self::status) 和
-    /// [`frame_rate`](Self::frame_rate)。固定值只是**目标/上限**：源没有新帧时导出仍可能
-    /// 返回 `None`，宿主刷新率低于目标时也会被 host tick 限制。
-    pub fn set_frame_rate(&self, rate: FrameRate) {
-        self.send_settings(SettingsCmd::FrameRate(rate));
-    }
-
-    /// 当前输出帧率设置（读引擎发布的状态，最多滞后一条命令）。
-    pub fn frame_rate(&self) -> FrameRate {
-        self.engine.get_state().frame_rate
-    }
     /// 获取当前的视频解码帧数，引擎渲染帧数。
     pub fn frame_counters(&self) -> Option<FrameCounters> {
         resolve(self.id).map(|s| s.frame_counters())

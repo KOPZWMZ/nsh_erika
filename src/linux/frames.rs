@@ -94,7 +94,7 @@ impl FrameBinder {
 
         // tick 回调每帧写这个槽，widget 的 `snapshot` 读它。
         let slot = self.texture.clone();
-
+      
         self.widget.add_tick_callback(move |widget, _clock| {
             let tick_started = Instant::now();
             let scale = widget.scale_factor() as f64;
@@ -117,7 +117,6 @@ impl FrameBinder {
                 export,
                 scale,
             });
-
             let (generation, image) = source.frame_snapshot();
             let count = ticks.get() + 1;
             ticks.set(count);
