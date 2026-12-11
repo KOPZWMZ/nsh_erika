@@ -26,7 +26,6 @@ cargo run                                    # 不经 nsh 的宿主，直接跑�
 | --- | --- | --- |
 | `TEST_VIDEO` | 片源路径 | `../../media/tiny.mkv` |
 | `TEST_DANMAKU` | 弹幕轨道（bilibili/json/…）；**`off` = 不挂弹幕** | `../../media/danmaku.json` |
-| `NSH_ERIKA_TRACE=1` | 打 `engine tick` / `tick ≈ paint ≈ frames` 探针 | 关 |
 | `NSH_PLAYER_BUILTIN=1` | 换成 NSH 内置 `<video>`（GStreamer）**做性能对照** | 关 |
 | `RUST_LOG=nsh_erika=info` | 控件的启动/出帧日志 | 关 |
 

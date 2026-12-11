@@ -354,13 +354,6 @@ fn main() -> glib::ExitCode {
         .or_else(|| std::env::var("TEST_VIDEO").ok())
         .unwrap_or_else(|| "../../media/tiny.mp4".to_owned());
     let player = ErikaPlayer::new().expect("引擎起不来");
-    // 旧命令用 `NSH_ERIKA_FRAME_HZ=60`；现在引擎侧没有这个 env 了，探针在这里转成 API。
-    if let Ok(value) = std::env::var("PROBE_FPS").or_else(|_| std::env::var("NSH_ERIKA_FRAME_HZ")) {
-        match value.parse::<nsh_erika::FrameRate>() {
-            Ok(rate) => player.set_frame_rate(rate),
-            Err(error) => eprintln!("[single-widget] {error}"),
-        }
-    }
     let source = player.view().expect("没有 ViewSource");
     let (width, height) = window_size();
 

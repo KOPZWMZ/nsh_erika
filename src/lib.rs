@@ -146,7 +146,6 @@
 //!
 //! - `core/source.rs`：`as_dmabuf()` / `as_shared_texture()` 各自只在对应平台编译；
 //! - `core/engine/render.rs`：Windows 那一支必须先挂出图面才出帧（`ensure_win_surface`）；
-//! - `core/trace.rs`：`TickProbe` 两平台共用（tick 来源不同，统计口径一样）。
 
 #![warn(missing_docs)]
 

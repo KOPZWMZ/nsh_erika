@@ -109,10 +109,10 @@ pub(crate) struct ErikaView {
     wired: Option<Wired>,
     /// 和回调共享的那份状态。
     shared: Arc<Mutex<Shared>>,
-    /// 量真实 vsync 的探针（只在 `NSH_ERIKA_TRACE=1` 时是 `Some`）。
+    /// 每显示帧敲一次门的起搏器（`Choreographer`，见 `android/vsync.rs`）。
     ///
-    /// 它自己续投 Choreographer 回调，所以必须活到组件销毁；`Drop` 只置停止标志，
-    /// 下一帧自己不再续投（见 `android/vsync.rs`）。
+    /// 它自己续投回调，所以必须活到组件销毁；`Drop` 只置停止标志，
+    /// 下一帧自己不再续投。
     vsync: Option<vsync::VsyncTicker>,
     #[allow(dead_code)]
     context: ComponentContext,
@@ -260,10 +260,12 @@ impl ErikaView {
                 let Some(source) = state.source.as_ref() else {
                     return; // 还没绑播放器 / 已解绑：没有引擎可叫
                 };
-                if state.window.is_none() {
-                    return; // 窗口摘了：引擎那边也没画布，叫了也白叫
-                }
-                source.vsync_tick();
+                // ⚠️ **窗口没了也要叫**：tick 现在是引擎唯一的唤醒源，而它同时也是
+                // **音频泵**（`pump_frame` 在没有 surface 时只泵音频、不绘制）。
+                // 这里早退过一次，后果是：surface 一摘（页面重建、窗口短暂消失），
+                // 引擎就再也不被叫醒 → 音频环塞满 192/192 → 10 秒后
+                // `audio frame consumer remained full` → playback error，整条播放死掉。
+                source.display_tick();
             });
             match context.with_env(|env| vsync::start(env, sink)) {
                 Ok(ticker) => Some(ticker),
@@ -605,6 +607,14 @@ fn sync(shared: &Arc<Mutex<Shared>>) {
         return;
     };
     let (width, height) = state.size;
+    // **0 尺寸不能挂**：`surfaceCreated` 时尺寸还是 (0,0)，真尺寸要等 `surfaceChanged`。
+    // 挂了会怎样：引擎那边夹成 1x1 建一次 swapchain，紧接着 resize 重建一次 ——
+    // 实测（电视）会留下"同一个 ANativeWindow 上两次 configure"的竞态，恢复时撞
+    // `ERROR_NATIVE_WINDOW_IN_USE_KHR`，最后 `Surface is not configured for presentation`
+    // 直接 panic。等一帧再挂，代价是 ≤16.7ms 黑屏，换来的是整条路不再抖。
+    if width == 0 || height == 0 {
+        return;
+    }
     // 只在这个小块里借 `window`：借出去期间不能写 `state.attached`。
     let (addr, copy) = match state.window.as_ref() {
         None => return,

@@ -1,14 +1,15 @@
 //! 独立弹幕层的 NSH Canvas 接线。
 //!
-//! 这一层只做三件事：
+//! 三件事，没有第四件：
 //!
-//! 1. 用 `on_layout` 把画布尺寸告诉 worker（`DanmakuViewport`）；
-//! 2. 每帧读 `player.position()`，用不可变的 `DfmPreparedLayout` 查 `frame_layout`；
+//! 1. `on_layout` 把画布尺寸告诉 worker（`DanmakuViewport`）；
+//! 2. 每个**显示帧**（`next_frame()`）读一次 `player.position()`，用不可变的
+//!    `DfmPreparedLayout` 查 `frame_layout`；
 //! 3. 把 `DanmakuPlacedItem` 翻译成 `Painter` 的 `fill_text` / `stroke_text`。
 //!
-//! 它**不发“要帧”命令**：`frame_layout` 是纯查询，UI 自己算。
-
-use std::time::{Duration, Instant};
+//! **没有限帧、没有墙钟相位、没有诊断开关**：有可见弹幕就每个显示帧重绘一次，
+//! 没有就停手（空 canvas 也会让整窗按 60 次/秒重绘，白烧）。
+//! `frame_layout` 是纯查询，这一层**不向 worker 要帧**。
 
 use nsh_core::canvas::{CanvasTextAlign, CanvasTextBaseline};
 use nsh_core::prelude::*;
@@ -17,8 +18,13 @@ use crate::{ErikaDanmakuSession, ErikaPlayer};
 
 /// 把独立弹幕层接到一个已经建好的播放器上。
 ///
-/// 用法：放在 `stack()` 里、盖在 `erika_video` 上；它的 `pointer_events` 是 `None`，
+/// 用法：放进**同一个 `view()`**（不是 `stack()` —— 那是原生导航栈，只渲染栈顶页面），
+/// 让它 `absolute().inset_0()` 盖在 `erika_video` 上；它的 `pointer_events` 是 `None`，
 /// 不会挡住视频的点击/手势。
+///
+/// ⚠️ 这个 `view()` 必须是**按视频宽高比算好尺寸的那个盒子**（播放器里通常叫 stage /
+/// video box），不是含黑边的外层舞台：这一层的 `on_layout` 直接决定 `set_viewport`，
+/// 尺寸取错 = 弹幕排版按错的高度算，还会飘到黑边里。
 pub fn danmaku_layer(player: ErikaPlayer, layer: ErikaDanmakuSession) -> impl IntoElement {
     let tick = signal(0_u64);
     let family = signal("sans-serif".to_owned());
@@ -39,24 +45,11 @@ pub fn danmaku_layer(player: ErikaPlayer, layer: ErikaDanmakuSession) -> impl In
         });
     }
 
-    // UI 帧循环：只负责让 canvas 的 painter 重跑；不向 worker 要帧。
-    //
-    // 这里有两个闸门，都是被实测逼出来的：
-    // - **没有可见弹幕时不 tick**：否则空 canvas 也会让整窗 60fps 重绘，
-    //   视频的 tick 会被拖到 50 上下；
-    // - **限帧**：`next_frame()` 跟的是显示器刷新率，120/144Hz 上会白烧。
-    //   `NSH_ERIKA_DANMAKU_FPS` 可覆盖，默认 60。
+    // 帧循环：每个显示帧让 painter 重跑一次；没有可见弹幕就不重绘。
     {
         let player = player.clone();
         let loop_layer = layer.clone();
-        let fps = std::env::var("NSH_ERIKA_DANMAKU_FPS")
-            .ok()
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|fps| fps.is_finite() && *fps >= 1.0 && *fps <= 240.0)
-            .unwrap_or(60.0);
-        let interval = Duration::from_secs_f64(1.0 / fps);
         spawn(async move {
-            let mut last = Instant::now() - interval;
             let mut had_items = false;
             loop {
                 next_frame().await;
@@ -67,7 +60,7 @@ pub fn danmaku_layer(player: ErikaPlayer, layer: ErikaDanmakuSession) -> impl In
                     .frame_layout(player.position())
                     .is_some_and(|frame| !frame.items.is_empty());
                 if !has_items {
-                    // 从有到无：再画一次把上一帧清掉，然后停手。
+                    // 从"有"到"没有"：再画一次把上一帧清掉，然后停手。
                     if had_items {
                         had_items = false;
                         tick.update(|n| *n += 1);
@@ -75,19 +68,19 @@ pub fn danmaku_layer(player: ErikaPlayer, layer: ErikaDanmakuSession) -> impl In
                     continue;
                 }
                 had_items = true;
-                let now = Instant::now();
-                if now.saturating_duration_since(last) < interval {
-                    continue;
-                }
-                last = now;
                 tick.update(|n| *n += 1);
             }
         });
     }
 
+    // TEMP-PROBE（2026-12-12）：确认"每帧文字光栅化"是不是 Linux 掉帧的唯一差异。
+    // `NSH_ERIKA_DANMAKU_RECT=1` 时用同位置同尺寸的实心矩形代替 fill/stroke_text，
+    // 其余（布局、条目数、tick、alpha 混合）完全不变。只用于 A/B，不是产品开关。
+    let debug_rect = std::env::var_os("NSH_ERIKA_DANMAKU_RECT").is_some();
+
     let layout_layer = layer.clone();
     canvas(move || {
-        let _ = tick.get();
+        let _ = tick.get(); // 订阅：`tick` 变了就让 painter 重跑
         let Some(frame) = layer.prepared() else {
             return Painter::new();
         };
@@ -102,6 +95,20 @@ pub fn danmaku_layer(player: ErikaPlayer, layer: ErikaDanmakuSession) -> impl In
 
         for item in &layout.items {
             if item.text.is_empty() {
+                continue;
+            }
+            if debug_rect {
+                painter = painter.save();
+                painter = painter
+                    .global_alpha(item.opacity)
+                    .fill_color(fill_color(item.color))
+                    .fill_rect(
+                        px(item.x),
+                        px(item.y),
+                        px(item.width.max(1.0)),
+                        px(item.height.max(1.0)),
+                    );
+                painter = painter.restore();
                 continue;
             }
             painter = painter.save();
@@ -133,6 +140,7 @@ pub fn danmaku_layer(player: ErikaPlayer, layer: ErikaDanmakuSession) -> impl In
         let height = bounds.size.height.0.max(1.0).round() as u32;
         layout_layer.set_viewport(width, height);
     })
+    .into_element()
 }
 
 fn fill_color(color: erika::danmaku::DanmakuColor) -> Hsla {

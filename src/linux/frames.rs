@@ -12,7 +12,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::rc::Rc;
-use std::time::Instant;
 
 use gtk::prelude::*;
 use nsh_platform_linux::gtk4 as gtk;
@@ -61,15 +60,8 @@ impl FrameBinder {
         self.ticking = ticking.clone();
         self.source = Some(source.clone());
 
-        let ticks = Rc::new(Cell::new(0_u64));
         // 上一次贴上去的帧代号：没变就说明没有新帧，别重复建纹理。
         let painted = Rc::new(Cell::new(u64::MAX));
-        let first = Rc::new(Cell::new(false));
-        let trace = crate::core::trace::enabled();
-        // 诊断：`NSH_ERIKA_TRACE=1` 时每秒一行 GTK tick 统计（实现在 `trace.rs`）。
-        // `add_tick_callback` 收的是 `Fn`，所以要内部可变性。
-        // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
-        let tick_probe = Rc::new(RefCell::new(crate::core::trace::TickProbe::from_env()));
         // 按**底层缓冲身份**复用 `GdkDmabufTexture`。
         //
         // erika 的导出池只有 3 个槽，底层 dma-buf 反复用；不复用时每帧都新建一个
@@ -94,45 +86,28 @@ impl FrameBinder {
 
         // tick 回调每帧写这个槽，widget 的 `snapshot` 读它。
         let slot = self.texture.clone();
-      
+
         self.widget.add_tick_callback(move |widget, _clock| {
-            let tick_started = Instant::now();
+            source.display_tick();
             let scale = widget.scale_factor() as f64;
             let width = (widget.width() as f64 * scale).round().max(1.0) as u32;
             let height = (widget.height() as f64 * scale).round().max(1.0) as u32;
-            
+
             // 按**视频宽高比**出帧：exports 是视频比例在控件里的内接矩形，不是整块控件。
             // 两个好处：
             //   1. 少合成/少搬运一大截像素（竖版控件里放 16:9 的片子能省一半以上）；
             //   2. erika 拿这个尺寸当 libass 的 `PlayRes`，所以字幕按它排版后不会再被
             //      aspect-fit 拉伸 —— 非全屏时字幕变扁那个 bug 顺带没了。
             let export = export_size(source.video_aspect(), width, height);
-            // 每个 tick 都更新几何 + 置"要画面"的旗标；**渲不渲由引擎的节流决定**
-            // （`core/schedule.rs` 的 `Schedule::frame`：按 `FrameRate` 设置，Auto=源节奏，30/60=固定）。
+            // 每个 tick 都更新几何；**渲不渲由引擎的 `content_due()` 决定**
+            // （媒体时间跨过新的内容帧序号才渲），这里只管"敲门"和几何。
             //
             // 为什么节流在引擎侧：宿主只有一个 60Hz 的帧时钟，拿它去猜"内容该多久一帧"
             // 要么被取整（24 → 20fps），要么要自己维护相位。引擎手里有解码器的真实出帧
             // 计数，判断"该不该渲"在那里最准。
-            source.set_canvas_size(CanvasSize {
-                export,
-                scale,
-            });
+            source.set_canvas_size(CanvasSize { export, scale });
             let (generation, image) = source.frame_snapshot();
-            let count = ticks.get() + 1;
-            ticks.set(count);
-            // 诊断：`NSH_ERIKA_TRACE=1` 时每 2 秒打一行状态。
-            if count % 120 == 1 && trace {
-                log::info!(
-                    "erika.video: tick {width}x{height} export={}x{} gen={generation} painted={} has_frame={} aspect={:?}",
-                    export.0,
-                    export.1,
-                    painted.get(),
-                    source.has_frame(),
-                    source.video_aspect(),
-                );
-            }
             let mut changed = false;
-            let mut swapped = false;
             if generation != painted.get() {
                 match image {
                     Some(image) => {
@@ -140,7 +115,6 @@ impl FrameBinder {
                             texture_cache.borrow_mut().clear();
                             cache_size.set(export);
                         }
-                        let import_started = Instant::now();
                         let imported = match dmabuf_identity_of(&image) {
                             Some(key) => {
                                 let cached = texture_cache.borrow().get(&key).cloned();
@@ -148,9 +122,7 @@ impl FrameBinder {
                                     Some(texture) => Some(texture),
                                     None => match texture_for(&image) {
                                         Some(texture) => {
-                                            texture_cache
-                                                .borrow_mut()
-                                                .insert(key, texture.clone());
+                                            texture_cache.borrow_mut().insert(key, texture.clone());
                                             Some(texture)
                                         }
                                         None => None,
@@ -160,29 +132,11 @@ impl FrameBinder {
                             // 不是 dma-buf（别的平台/别的路径）：直接建一张，不缓存。
                             None => texture_for(&image),
                         };
-                        // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
-                        crate::core::timings::record_gdk_import(
-                            import_started.elapsed().as_micros() as u64,
-                        );
                         match imported {
                             Some(texture) => {
                                 *slot.borrow_mut() = Some(texture);
                                 changed = true;
-                                swapped = true;
-                                source.mark_taken();  
-                                if !first.get() {
-                                    first.set(true);
-                                    // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）（这条一次性日志也是临时的）
-                                    if let Some(frame) = image.as_dmabuf() {
-                                        log::info!(
-                                            "erika.video: 第一帧 dma-buf {}x{} stride={} offset={}",
-                                            frame.width(),
-                                            frame.height(),
-                                            frame.stride(),
-                                            frame.offset(),
-                                        );
-                                    }
-                                }
+                                source.mark_taken();
                             }
                             // 导入失败（GSK 后端接不了 dma-buf）：没有兜底路径。
                             // 记下来（下一帧直接 Break）并告诉引擎；怎么办由调用者决定。
@@ -206,25 +160,15 @@ impl FrameBinder {
                     None => {
                         *slot.borrow_mut() = None;
                         changed = true;
-                        // 换片了，下一张就是新片的"第一帧"（日志再打一次，方便按片排查）。
-                        first.set(false);
                     }
                 }
                 painted.set(generation);
             }
-            
+
             // 换了纹理 / 撤了画面就重绘。放在这里 = 所有 borrow 都已释放；
             // `queue_draw` 可能同步触发 snapshot，绝不能在 borrow_mut 里调。
             if changed {
                 widget.queue_draw();
-            }
-            // 诊断（`NSH_ERIKA_TRACE=1`，实现在 `trace.rs`）
-            if let Some(probe) = tick_probe.borrow_mut().as_mut() {
-                let now = Instant::now();
-                probe.note_busy(now.saturating_duration_since(tick_started));
-                if probe.tick(now, swapped) {
-                    probe.print(now);
-                }
             }
             gtk::glib::ControlFlow::Continue
         });

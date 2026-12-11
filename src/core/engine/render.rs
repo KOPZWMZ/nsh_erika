@@ -9,9 +9,9 @@
 //! | Windows | `ensure_win_surface` + `render_tick`(`MISC_SHARED` 快照) | 有控件接货(`has_waker`) |
 //! | Android | `render_tick` 直画 `ANativeWindow` | 窗口挂着(`surface_metrics`) |
 //!
-//! **没有人"要帧"**:宿主(GTK tick / NSH 的 `draw`)只是**呈现时机** —— 它们从帧槽里取
-//! 最新的一帧,不参与决定"要不要渲"。节拍永远由 `schedule` 按 `FrameRate` 决定
-//! (跟源时用容器声明的帧率,或固定 30/60)。
+//! **没有人"要帧"**:宿主(GTK tick / NSH 的 `draw` / Choreographer)只负责**每显示帧敲一次门**
+//! (`ErikaCmd::DisplayTick`)。要不要渲由引擎的 `content_due()` 判:媒体时间跨过新的
+//! 内容帧序号才渲一帧 —— 所以"驱动 60、渲染 25"不需要任何帧率设置。
 //!
 //! 顺带:`export_frame_dmabuf` / `render_tick` 同时也是**音频消费泵**,所以"帧节拍"
 //! 就是"音频节拍" —— 没有独立的音频节拍了。
@@ -105,11 +105,6 @@ impl ErikaEngine {
         }
         self.render_now()
     }
-    pub(super) fn refresh_frame(&mut self, ctx: &ActorContext<Self>) {
-        if let Some(reason) = self.render_now() {
-            self.fail(ctx, reason);
-        }
-    }
     pub(crate) fn render_now(&mut self) -> Option<String> {
         // Android 不用这两个值（窗口尺寸在 attach 时已经交给 erika），cfg 掉免得 unused。
         #[cfg(not(target_os = "android"))]
@@ -126,19 +121,8 @@ impl ErikaEngine {
         };
 
         // Linux：导出这一帧（线性 dma-buf → `FrameImage::Dmabuf`）。Windows 的分支在下面。
-        //
-        // ⏱ 这一步是整个链路里**唯一没被计时**的一段：把渲染结果铺进一块**线性**
-        // dma-buf（GPU 要去平铺/搬运），代价随像素数走。怀疑卡顿就在这里，所以记下来。
-        #[cfg(target_os = "linux")]
-        let export_started = std::time::Instant::now();
         #[cfg(target_os = "linux")]
         let result = self.presenter.export_frame_dmabuf(width, height, scale);
-        #[cfg(target_os = "linux")]
-        {
-            let micros = export_started.elapsed().as_micros() as u64;
-            // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
-            crate::core::timings::record_export(micros);
-        }
         #[cfg(target_os = "linux")]
         match result {
             Ok(Some(frame)) => {

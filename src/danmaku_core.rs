@@ -10,7 +10,7 @@
 //! - 视频引擎继续按源帧率出帧；presenter 的弹幕在独立模式下应被关掉，
 //!   否则同一批弹幕会画两遍。
 
-mod canvas;
+pub(crate) mod canvas;
 
 use std::{
     sync::{Arc, RwLock},

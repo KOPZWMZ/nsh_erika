@@ -18,6 +18,9 @@ fn main() -> impl std::process::Termination {
         title: "nsh_erika_demo".to_owned(),
         app_id: "com.example.nsh_erika_demo".to_owned(),
         size: (1280, 720),
+        // TEMP-PROBE（2026-12-12）：`cargo run` 没有 `nsh run --fps`，用环境变量打开
+        // 同一个性能监视器（每秒一条 `nsh::fps … gap …`）。
+        fps: std::env::var_os("NSH_ERIKA_FPS_LOG").is_some(),
         ..Default::default()
     };
     nsh_erika::register(&options.components);

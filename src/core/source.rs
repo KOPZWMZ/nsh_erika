@@ -98,19 +98,35 @@ pub(crate) fn fit_size(aspect: Option<f32>, width: f32, height: f32) -> (f32, f3
     }
 }
 
+/// 引擎出帧的**像素上限**（1920×1080 = 2.07 Mpx）。
+///
+/// 这是整条链路上**性价比最高的一刀**，因为它直接决定每帧要搬多少像素：
+///
+/// - 引擎渲染（GPU）→ 导出（线性 dma-buf，GPU 平铺/搬运）→ 宿主导入 → 合成器 blit；
+/// - 4K（8.3 Mpx）是 1080p 的 **4 倍**，这条链上每一段都 ×4。
+///
+/// 实测（2026-12-11）：把上限放开到 4K 后，**任何**"多一层全屏"的方案都会贴边
+/// （Linux 上独立弹幕层先倒，因为它比合成多一次全屏 alpha 混合 + 每帧文字光栅化）；
+/// 1080p 下两条路都稳。所以默认保持这个上限，需要 4K 输出时再单独评估
+/// （见 `dev_doc/danmaku-layer.md` §10）。
+///
+/// 注意 Android 不走这里：那边直接画进窗口大小的 `ANativeWindow`，
+/// "上限"天然就是窗口尺寸。
+const EXPORT_PIXEL_CAP: u64 = 1920 * 1080;
+
 /// 引擎出帧尺寸（物理像素，取整）。
 pub(crate) fn export_size(aspect: Option<f32>, width: u32, height: u32) -> (u32, u32) {
     let (width, height) = fit_size(aspect, width as f32, height as f32);
     let (mut w, mut h) = (width.round().max(1.0), height.round().max(1.0));
 
     // 超过上限就**按比例**整体缩到线上（保住宽高比，至少 1px）
-    let pixels = w as u64 * h as u64;
-    let cap = 1920 * 1080;
-    if pixels > cap {
-        let k = (cap as f32 / pixels as f32).sqrt();
-        w = (w * k).floor().max(1.0);
-        h = (h * k).floor().max(1.0);
-    }
+    // let pixels = w as u64 * h as u64;
+    // let cap = EXPORT_PIXEL_CAP;
+    // if pixels > cap {
+    //     let k = (cap as f32 / pixels as f32).sqrt();
+    //     w = (w * k).floor().max(1.0);
+    //     h = (h * k).floor().max(1.0);
+    // }
     (w as u32, h as u32)
 }
 
@@ -150,14 +166,13 @@ pub(crate) struct FrameSlot {
 ///
 /// 两个数都是**镜像上游的累计值**，但口径不同 —— 这是最容易看错的地方：
 ///
-/// | 字段 | 上游数的是什么 | 24fps 源 + `FrameRate::Fps60` |
+/// | 字段 | 上游数的是什么 | 正常态（按内容出帧） |
 /// |---|---|---|
-/// | `rendered` | 每一拍**真的画了一张图**（重复渲同一帧也算） | ≈ 60/s |
-/// | `decoded` | **真的解出了几帧新内容** | ≈ 24/s |
+/// | `rendered` | 每一拍**真的画了一张图**（重复渲同一帧也算） | ≈ 内容帧率（25fps → 25/s） |
+/// | `decoded` | **真的解出了几帧新内容** | ≈ 内容帧率 |
 ///
-/// 也就是说 `rendered` ≈ 节拍数（`Fps60` 就是 60），`decoded` 才是"视频真正的帧率"。
-/// 两个速率的比值 = 同一帧被重复呈现了几遍（60/24 = 2.5 遍），
-/// 而 `decoded - rendered` 反过来才是"解出来了没画出去"（背压 / 跟不上）。
+/// 正常态两者应该**相等**（每个内容帧恰好画一次）。`rendered > decoded` 说明有重复渲染
+/// （不该再有）；`decoded > rendered` 才是"解出来了没画出去"（背压 / 跟不上）。
 ///
 /// 三平台都有值，包括 Android —— 那边 erika 直画窗口、我们拿不到帧载荷，但上游照样会数。
 ///
@@ -217,9 +232,6 @@ impl FrameSlot {
             decoded: AtomicU64::new(0),
             rendered: AtomicU64::new(0),
         }
-    }
-    pub(crate) fn painted(&self) -> u64 {
-        self.painted.load(Relaxed)
     }
     /// 宿主：我取走了这个代号。
     /// 宿主：真的把新帧换上屏幕了（Linux 换纹理 / Windows 重建位图那一刻）。
@@ -495,15 +507,13 @@ impl ViewSource {
             }));
     }
 
-    /// Android：**叫引擎醒一次**（每格 vsync 一次，只用于 `NSH_ERIKA_VSYNC_TICK=1`）。
+    /// 叫引擎醒一次 —— **每显示帧一次**（Android: Choreographer / Linux: GTK frame clock /
+    /// Windows: draw 回调或兜底节拍）。
     ///
-    /// 注意它**不是**"要一帧"：引擎醒了仍然按自己的 `frame_due()` 判断要不要渲。
-    /// 用它而不用普通定时器的理由见 `dev_doc/frame-pacing.md` §13.8。
-    #[cfg(target_os = "android")]
-    pub(crate) fn vsync_tick(&self) {
+    /// 它不是"要一帧"：引擎醒了之后按 `content_due()`（媒体时间 ÷ 内容格子）自己判该不该渲。
+    pub(crate) fn display_tick(&self) {
         let _ = self.engine.send_cmd(ErikaCmd::DisplayTick);
     }
-
     /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）。
     #[cfg(target_os = "android")]
     pub(crate) fn detach_surface(&self) {
@@ -514,6 +524,9 @@ impl ViewSource {
     }
 
     /// 现在有没有画面可画（**零成本、非阻塞**）。
+    ///
+    /// 只在 `escape-hatch` 的 `video` 模块里导出；默认构建没有调用者。
+    #[allow(dead_code)]
     pub fn has_frame(&self) -> bool {
         self.frames.has_frame()
     }

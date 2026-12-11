@@ -59,10 +59,10 @@
 //! 想"片源变了才打开"就把 `open` 挂在片源信号的变化上 ——
 //! **别把 `open` 直接写在每次都会重跑的地方**(等于反复重开)。
 //!
-//! # 出帧:引擎自驱
+//! # 出帧:显示端敲门,内容决定
 //!
-//! 出帧的**节拍**和**触发**都在引擎里(`core/schedule.rs` 的 `Schedule::frame`:按
-//! `FrameRate` 跟源 / 固定 30 / 固定 60)。宿主不参与"要不要渲"这个决定:
+//! 出帧**只有一个判据**：引擎的 `content_due()`（「媒体时间 ÷ 内容帧间隔」的整数商变没变）。
+//! 宿主只负责**每显示帧敲一次门**（`ErikaCmd::DisplayTick`），不参与"要不要渲"这个决定:
 //!
 //! | 平台 | 门禁 | 宿主做的事 |
 //! |---|---|---|
@@ -128,8 +128,7 @@ const CALL_WITH_TIMEOUT: Duration = Duration::from_millis(200);
 ///   `duration()` / `is_playing()` / `tracks()` —— 要"此刻一个值"就用它们；
 /// - **组查**（就是本结构）：一次拿到一组**同一瞬间**的值，外加"变了"的通知
 ///   （[`subscribe_status`](ErikaPlayer::subscribe_status)）。其中**只有 presenter 侧的
-///   那几项**（`volume` / `muted` / `danmaku` / `subtitle` / `error`）和引擎自己的
-///   `frame_rate` 必须从这里拿。
+///   那几项**（`volume` / `muted` / `danmaku` / `subtitle` / `error`）必须从这里拿。
 ///
 /// 四条限制，写进签名也写不到，只能靠这段话：
 ///
