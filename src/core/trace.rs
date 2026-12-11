@@ -43,6 +43,9 @@
 use std::time::{Duration, Instant};
 
 /// 统一的开关判断：`NSH_ERIKA_TRACE=1`（任何非空、非 `0` 的值）。
+///
+/// Android 上没有探针用它（那边的宿主侧统计不存在），编出来是死代码。
+#[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) fn enabled() -> bool {
     std::env::var_os("NSH_ERIKA_TRACE")
         .map(|value| !value.is_empty() && value != "0")

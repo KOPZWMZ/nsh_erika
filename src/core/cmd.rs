@@ -198,4 +198,9 @@ pub(crate) enum CanvasCmd {
     /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）——`detach_surface`，
     /// 之后不再出帧，但音频照常泵（`render_tick` 没有 surface 时是安全的：它只跳过绘制）。
     DetachSurface,
+    /// Android：**一格 vsync 到了**（`NSH_ERIKA_VSYNC_TICK=1` 时才有）。
+    ///
+    /// 它是**唤醒源**，不是"要一帧"：引擎醒来看一眼 `schedule.frame_due()`，到点才出帧，
+    /// 没到点就什么都不做。这样"什么时候可以上屏"由显示器的网格给，而不是我们自己算。
+    Vsync,
 }

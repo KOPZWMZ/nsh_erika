@@ -46,13 +46,11 @@ const EARLY: Duration = Duration::from_millis(10); // 可以接受的提前量
 const FASTEST: Duration = Duration::from_nanos(16_666_667);
 /// 出帧周期的上限。慢于 20fps 就没道理了（没有任何内容源比这更慢还值得播）。
 pub const SLOWEST: Duration = Duration::from_millis(50);
-/// 相对源节奏的提前量：略微超前，保证新帧到的时候我们已经问过它。
-const LEAD: f64 = 0.95;
 
 /// 由源的出帧间隔算出"引擎该多久渲一帧"（`FrameRate::Auto`）。
 fn interval_for_source(source_interval: Option<Duration>) -> Duration {
     match source_interval {
-        Some(interval) => interval.mul_f64(LEAD).clamp(FASTEST, SLOWEST),
+        Some(interval) => interval.clamp(FASTEST, SLOWEST),
         // 容器没声明帧率（实时流、少数容器）：按最快跑 —— 宁可多问一次，也别让画面饿着。
         None => FASTEST,
     }
@@ -80,6 +78,8 @@ pub(super) fn frame_interval(rate: FrameRate, source_interval: Option<Duration>)
 pub(super) struct Schedule {
     pub(super) frame: Tick,
     pub(super) progress: Tick, // 100ms
+    /// 唤醒源是不是外部 vsync（Android 的 `Choreographer`，见 [`Self::set_vsync_driven`]）。
+    vsync_driven: bool,
 }
 
 impl Schedule {
@@ -93,10 +93,47 @@ impl Schedule {
         Self {
             frame: Tick::new(FASTEST),
             progress: Tick::new(PROGRESS_EVERY),
+            vsync_driven: false,
         }
     }
 
-    pub(super) fn next_wait(&self) -> Duration {
+    /// 唤醒源换成外部 vsync（Android 默认，只有那边有真网格）。
+    ///
+    /// **一旦打开就是唯一来源**：没有"多久没收到就退回定时器"的降级路径（试过，代价是
+    /// 一次整机停顿就把后面整场播放降级成相位漂）。
+    ///
+    /// 打开之后循环**不再自己睡到 frame deadline**：每格 vsync 都会把它叫醒一次
+    /// （[`crate::core::cmd::CanvasCmd::Vsync`]），到点才渲、没到点就回去睡。
+    ///
+    /// 为什么要这样（而不是继续用 `next_wait`）：`Tick` 的 deadline 是**累加**出来的，
+    /// 它和显示器的网格是两个独立时钟，拍频必然产生相位漂——实测 25fps（40ms = 2.4 格）
+    /// 时相位每 200ms 扫完一圈，落在合成器截点后面的那些帧就晚一格上屏。
+    /// 换成 vsync 叫醒之后，"什么时候可以上屏"这个问题的答案由显示器给，
+    /// 内容 deadline 仍然精确（`mark()` 还是 `+= every`，媒体时间不受量化影响）。
+    ///
+    /// 只有 Android 会调它（`vsync_driven` 只有那边有真网格），别的平台编出来是死代码。
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(super) fn set_vsync_driven(&mut self, driven: bool) {
+        self.vsync_driven = driven;
+    }
+    pub(super) fn is_vsync_driven(&self) -> bool {
+        self.vsync_driven
+    }
+
+    /// `driven` = 是否由 vsync 叫醒（构造时定，运行期不变）。
+    ///
+    /// vsync 模式下循环**不再自己按 frame deadline 睡**：只按进度节拍（≤100ms）或来命令醒，
+    /// 帧节拍交给每格 vsync（`CanvasCmd::Vsync`）去触发 `frame_due()`。
+    /// 否则定时器会自己在 deadline 上醒来出帧，vsync 就白接了。
+    pub(super) fn next_wait(&self, driven: bool) -> Duration {
+        if driven {
+            return self
+                .progress
+                .next
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100))
+                .max(Duration::from_millis(1));
+        }
         self.frame
             .next
             .min(self.progress.next)
@@ -106,21 +143,37 @@ impl Schedule {
     pub(super) fn frame_due(&self) -> bool {
         self.frame.due()
     }
+
     ///正常帧周期
     pub(super) fn frame_advance(&mut self) {
         self.frame.mark()
     }
+    /// 命令改变了内容起点时用：deadline 不允许比"现在 + 一个周期"更远。
+    /// 注意是**夹住上界**，不是重设成 now + every —— 后者会把拍子吸附到网格（25fps 掉成 20fps）。
+    pub(super) fn frame_clamp(&mut self) {
+        let upper = Instant::now() + self.frame.every;
+        if self.frame.next > upper {
+            self.frame.next = upper;
+        }
+    }
     ///等待取帧的周期，对齐之后变回正常周期
     pub(super) fn frame_backoff(&mut self) {
-        self.frame.next += Duration::from_millis(3)
+        self.frame.next = Instant::now() + Duration::from_millis(3)
     }
     pub(super) fn frame_hold_audio(&mut self) {
-        self.frame.next += AUDIO_MARGIN
+        self.frame.next = Instant::now() + AUDIO_MARGIN
     }
 
     pub(super) fn set_frame(&mut self, every: Duration) {
         self.frame.set_every(every);
-        self.frame.mark(); 
+        self.frame.mark();
+    }
+    /// 当前帧节拍周期（诊断 / "周期变了"判定用）。
+    ///
+    /// 现在循环里不再每轮比对周期（那句已被删掉），暂时没有调用方 —— 留着给诊断/调试用。
+    #[allow(dead_code)]
+    pub(super) fn frame_every(&self) -> Duration {
+        self.frame.every
     }
     pub(super) fn progress_due(&self) -> bool {
         self.progress.due_at(Instant::now() + EARLY)

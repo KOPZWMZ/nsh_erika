@@ -25,7 +25,20 @@ impl ErikaEngine {
             PlaybackCmd::Pause => self.play_or_pause(ctx, false),
             PlaybackCmd::Seek(pos) => self.seek(pos, ctx),
         }
+        // 命令改变了内容起点 —— 立刻重画一帧是**必须**的（否则 seek 之后要等下一拍才见到新画面）。
+        //
+        // 但 vsync 驱动时**不要在这里渲**：那样会 off-grid 提交一次，紧接着下一个
+        // vsync tick 的重锚又提交一次 —— seek 之后一格里两次提交，正是那段"乱"的来源。
+        // 把媒体时间 deadline 作废即可：下一个 tick 会重锚并渲一帧（≤16.7ms 后，仍在格上）。
+        #[cfg(target_os = "android")]
+        if self.schedule.is_vsync_driven() {
+            self.content_index = None;
+        } else {
+            self.refresh_frame(ctx);
+        }
+        #[cfg(not(target_os = "android"))]
         self.refresh_frame(ctx);
+        self.schedule.frame_clamp();
     }
 
     fn open(&mut self, req: MediaRequest, ctx: &ActorContext<Self>) {
@@ -119,6 +132,12 @@ impl ErikaEngine {
         if !self.presenter.player().has_open_media() {
             return;
         }
+        // 在日志里留一条**显式标记**：看节拍/供给曲线时必须能把"seek 造成的
+        // 一两秒恢复期"和"稳态卡顿"分开，否则两边混在一起永远说不清。
+        log::info!(
+            "erika.video: seek → {:.3}s（下方 1~2 秒的抖动属于 preroll，不是稳态问题）",
+            position.as_secs_f64()
+        );
         self.control(ctx, "seek", move |p| p.seek(position));
     }
     /// 停播。状态由 erika 自己维护:停完是 `PlayerState::Stopped`,而**媒体仍然开着**

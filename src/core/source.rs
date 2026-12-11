@@ -495,6 +495,16 @@ impl ViewSource {
             }));
     }
 
+    /// Android：**叫引擎醒一次**（每格 vsync 一次，只用于 `NSH_ERIKA_VSYNC_TICK=1`）。
+    ///
+    /// 注意它**不是**"要一帧"：引擎醒了仍然按自己的 `frame_due()` 判断要不要渲。
+    /// 用它而不用普通定时器的理由见 `dev_doc/frame-pacing.md` §13.8。
+    #[cfg(target_os = "android")]
+    pub(crate) fn vsync_tick(&self) {
+        use crate::core::cmd::CanvasCmd;
+        let _ = self.engine.send_cmd(ErikaCmd::Canvas(CanvasCmd::Vsync));
+    }
+
     /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）。
     #[cfg(target_os = "android")]
     pub(crate) fn detach_surface(&self) {

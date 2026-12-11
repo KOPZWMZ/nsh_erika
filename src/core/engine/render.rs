@@ -63,6 +63,9 @@ impl ErikaEngine {
                 self.detach_android_surface();
                 false
             }
+            // 一格 vsync：**什么都不做**就是全部语义。它只是把 `run` 从 sleep 里叫醒，
+            // 醒来之后那套 `frame_due() → pump_frame()` 照旧。真正的活一点没搬。
+            CanvasCmd::Vsync => true,
         }
     }
 

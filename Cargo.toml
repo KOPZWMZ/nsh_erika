@@ -26,7 +26,7 @@ libc = "0.2.191"
 # Linux 另需两样东西（见文件末尾的 `[patch.crates-io]` 和 `scripts/prepare-linux-deps.sh`）：
 #   - 打补丁的 `wgpu-hal`：Vulkan 直接导入要用 `Texture::set_external_initial_usage`；
 #   - 补丁版 libass：`erika/build.rs` 断言它存在（系统 libass 缺"有序内存字体回退"）。
-erika = { git = "https://github.com/AimesSoft/liberika", branch = "main", features = [
+erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.9", features = [
     "wgpu",
 ] }
 
@@ -102,4 +102,4 @@ members = ["examples/nsh_erika_demo"]
 # "path override … has altered the original list of dependencies" 警告，而且配置不入 git，
 # 别人 clone 下来编不过。`[patch]` 在解析阶段换源，lock 里记的是真实来源。
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/AimesSoft/liberika", branch = "main" }
+wgpu-hal = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.9" }
