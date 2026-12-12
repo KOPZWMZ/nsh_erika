@@ -8,6 +8,7 @@
 
 use actor_lite::ActorContext;
 use erika::danmaku::{DanmakuTimeline, DanmakuTrackSource};
+use std::sync::Arc;
 
 use super::ErikaEngine;
 use crate::core::cmd::DanmakuCmd;
@@ -25,7 +26,8 @@ impl ErikaEngine {
                 self.presenter.set_danmaku_composited(composited);
                 self.danmaku_overlay = !composited;
                 // 立刻对齐一次：切到独立层时别让第一帧空着，切回合成时把邮箱清掉。
-                self.publish_danmaku_layout();
+                self.danmaku_last_prepared = None;
+                self.publish_danmaku_state();
             }
             DanmakuCmd::AddTrack { uri, name } => self.add_danmaku_track(uri, name, ctx),
             DanmakuCmd::UpdateConfig(f) => {
@@ -61,9 +63,9 @@ impl ErikaEngine {
                     );
                 }
             }
+            // 这三条只属于旧独立层（它自己有 worker）；presenter 合成路径用不到。
             DanmakuCmd::SetViewport { .. } => {}
-            // 位图烘焙 / GPU plan 只属于独立层；presenter 合成路径用不到。
-            DanmakuCmd::BakeItem { .. } => {}
+
             DanmakuCmd::RenderPlan { .. } => {}
             DanmakuCmd::GlobalOffset(offset_micros) => {
                 self.presenter.set_danmaku_global_offset(offset_micros)
@@ -82,14 +84,28 @@ impl ErikaEngine {
     /// **布局是 `media_time` 的纯函数**（窗口内二分 + 算 x），所以这里不碰解码、不要求新的
     /// 视频帧：视频仍按 `content_due()` 出帧（24fps），弹幕按显示帧走（60Hz）。
     /// 合成模式下没人读这格邮箱，直接返回 —— 不发就是零成本。
-    pub(super) fn publish_danmaku_layout(&mut self) {
+    /// 把 presenter 的窗口快照（以及正在烘图时的逐字形计划）交给宿主。
+    ///
+    /// **不发布"每帧的结果"**：窗口变了才换（`Arc` 指针比较），宿主自己用读到的
+    /// `media_time` 查布局 —— 见 [`DanmakuSlot`](crate::core::source::DanmakuSlot)。
+    pub(super) fn publish_danmaku_state(&mut self) {
         if !self.danmaku_overlay {
+            self.danmaku.clear();
+            self.danmaku_last_prepared = None;
             return;
         }
-        let layout = self
-            .presenter
-            .danmaku_frame_layout(self.presenter.media_time());
-        self.danmaku.publish(layout);
+
+        // 窗口：换了才发布（约一秒一次），宿主每帧只做一次克隆。
+        let window = self.presenter.danmaku_prepared();
+        let changed = match (&window, &self.danmaku_last_prepared) {
+            (Some((next, _)), Some((last, _))) => !Arc::ptr_eq(next, last),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            self.danmaku_last_prepared = window.clone();
+            self.danmaku.publish_prepared(window.map(Arc::new));
+        }
     }
 
     fn add_danmaku_track(&mut self, uri: String, name: String, ctx: &ActorContext<Self>) {

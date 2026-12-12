@@ -1,7 +1,7 @@
 //! 单 widget 对照实验：视频纹理 + 同一个 60Hz 矩形，画在同一个 `GtkWidget` 里。
 //!
-//! 和 demo 的 `NSH_ERIKA_OVERLAY_PROBE` 的区别只有一个：
-//! 那边是“原生 `gtk::Picture` + 兄弟 Canvas”，这边是**一个自定义 widget 的 snapshot**。
+//! 和 demo 的独立弹幕层（`danmaku_overlay`，原生 `gtk::Picture` + 兄弟 Canvas）
+//! 的区别只有一个：这边是**一个自定义 widget 的 snapshot**。
 //!
 //! ```sh
 //! cargo run --release --example single_widget_probe --features escape-hatch -- /path/to/video.mkv
@@ -10,7 +10,18 @@
 //! ```
 //!
 //! `PROBE_FPS` 取 `auto` / `30` / `60`，默认 `auto`（跟视频源）；`NSH_ERIKA_FRAME_HZ`
-//! 作为旧实验命令的别名也认。
+//! 作为旧实验命令的别名也认。⚠️ **HEAD 上引擎已固定跟源，`PROBE_FPS` 是文档残留**：
+//! 2026-12-12 的重构删掉了 `FrameRate`，探针不再设置帧率。
+//!
+//! `PROBE_CAP=1920x1080` 把**导出尺寸**按比例压到该面积以内（引擎渲染 / dma-buf 导出 /
+//! 宿主导入 / 合成器 blit 全都正比于像素数）。生产侧同一个刀口是
+//! `core::source::EXPORT_PIXEL_CAP`（**当前在 working tree 里被注释掉了**）。
+//! 全屏 4K 源是 2560×1600 导出，设成 1080p 就是 2 倍面积的差距。
+//!
+//! ⚠️ **必须每 tick 敲一次 `ViewSource::display_tick()`**：引擎只在收到 `DisplayTick`
+//! 的那一轮出帧（`engine.rs` 的 `ErikaCmd::DisplayTick => return true`）。不敲的话
+//! tick/draw 照样 ≈60/s，但永远没有帧发布过来 —— 窗口全黑。生产路径的
+//! `FrameBinder`（`src/linux/frames.rs`）第一件事就是敲这一声。
 //!
 //! 窗口标题会显示当前视频路径；按 `Esc` 退出。
 
@@ -49,11 +60,19 @@ mod imp {
         pub next_tick: Cell<Option<Instant>>,
         pub frames: Cell<u32>,
         pub draws: Cell<u32>,
+        /// 真正换上新纹理的次数：应该 ≈ 内容帧率（24fps 源就是 24/s）。
+        /// 一直是 0 = 引擎没出帧（没敲 `display_tick`）或者 dma-buf 导入失败。
+        pub new_frames: Cell<u32>,
         pub text_count: Cell<usize>,
         pub draw_rect: Cell<bool>,
         pub last_report: Cell<Option<Instant>>,
         pub last_frame: Cell<Option<Instant>>,
         pub max_gap: Cell<Duration>,
+        /// `PROBE_CAP=1920x1080`：导出像素上限（`(0,0)` = 不限）。
+        /// 生产侧同一个刀口是 `core::source::EXPORT_PIXEL_CAP`。
+        pub cap: Cell<(u32, u32)>,
+        /// 上一次真正交给引擎的导出尺寸（只用于打印）。
+        pub export: Cell<(u32, u32)>,
     }
 
     #[glib::object_subclass]
@@ -67,7 +86,9 @@ mod imp {
 
     impl WidgetImpl for ProbeWidget {
         fn measure(&self, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
-            (0, 0, 0, 0)
+            // 基线和生产控件一样用 -1：返回 0 会被 GTK 当成"报了基线"，
+            // 于是刷 "reported a horizontal baseline" 警告。
+            (0, 0, -1, -1)
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
@@ -104,6 +125,15 @@ impl ProbeWidget {
                 .map(|value| value != "0")
                 .unwrap_or(true),
         );
+        imp.cap.set(
+            std::env::var("PROBE_CAP")
+                .ok()
+                .and_then(|value| {
+                    let (w, h) = value.split_once('x')?;
+                    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+                })
+                .unwrap_or((0, 0)),
+        );
 
         let weak = widget.downgrade();
         widget.add_tick_callback(move |_widget, _clock| {
@@ -130,6 +160,11 @@ impl ProbeWidget {
         let Some(source) = imp.source.borrow().clone() else {
             return;
         };
+
+        // 引擎的"敲门"：**每一显示帧一次**。引擎只在收到 `DisplayTick` 的那一轮判
+        // `content_due()` 并出帧；这一声不敲，tick/draw 照样 60/s，但帧槽永远是空的
+        //（窗口全黑，帧率数字还很漂亮）。生产路径在 `src/linux/frames.rs` 的 tick 回调里。
+        source.display_tick();
 
         // 限 60Hz：和弹幕层同一个呈现节奏；视频本身由引擎按源帧率节流。
         //
@@ -161,22 +196,52 @@ impl ProbeWidget {
         if report_due {
             let frames = imp.frames.get();
             let draws = imp.draws.get();
+            let new_frames = imp.new_frames.get();
             let max_gap = imp.max_gap.get();
+            // 诊断：帧槽空的时候，要能一眼分清"引擎没解码/没出帧"和"出帧了但没导入"。
+            let diag = imp.player.borrow().as_ref().map_or_else(
+                || "player=无".to_owned(),
+                |player| {
+                    let counters = player.frame_counters().unwrap_or_default();
+                    format!(
+                        "play={} pos={:?} dec={} rnd={} present={} size={:?} export={:?} err={:?}",
+                        player.is_playing(),
+                        player.position(),
+                        counters.decoded,
+                        counters.rendered,
+                        counters.presented,
+                        player.video_size(),
+                        imp.export.get(),
+                        player.last_error(),
+                    )
+                },
+            );
             eprintln!(
-                "[single-widget] tick≈{frames}/s draw≈{draws}/s maxgap={}ms",
+                "[single-widget] tick≈{frames}/s draw≈{draws}/s 新帧≈{new_frames}/s maxgap={}ms | {diag}",
                 max_gap.as_millis()
             );
             imp.frames.set(0);
             imp.draws.set(0);
+            imp.new_frames.set(0);
             imp.max_gap.set(Duration::ZERO);
             imp.last_report.set(Some(now));
         }
 
         let scale = self.scale_factor() as f64;
-        let width = (self.width() as f64 * scale).round().max(1.0) as u32;
-        let height = (self.height() as f64 * scale).round().max(1.0) as u32;
+        let canvas_w = (self.width() as f64 * scale).round().max(1.0) as f32;
+        let canvas_h = (self.height() as f64 * scale).round().max(1.0) as f32;
+        // 和生产侧同一套：导出 = 视频比例在画布里的**内接矩形**，再按 `PROBE_CAP` 砍面积。
+        // 全屏时这一步很关键：不内接会把 16:9 拉成窗口比例，不设上限则是整窗 4M 像素。
+        let aspect = imp
+            .player
+            .borrow()
+            .as_ref()
+            .and_then(|player| player.video_aspect());
+        let (fit_w, fit_h) = fit_inscribed(aspect, canvas_w, canvas_h);
+        let (export_w, export_h) = cap_pixels(fit_w, fit_h, imp.cap.get());
+        imp.export.set((export_w, export_h));
         source.set_canvas_size(CanvasSize {
-            export: (width, height),
+            export: (export_w, export_h),
             scale,
         });
 
@@ -184,7 +249,7 @@ impl ProbeWidget {
         if generation != imp.generation.get() {
             if let Some(image) = image {
                 if let Some(frame) = image.as_dmabuf() {
-                    self.update_texture(&image, frame, (width, height));
+                    self.update_texture(&image, frame, (export_w, export_h));
                 }
             }
             imp.generation.set(generation);
@@ -219,7 +284,11 @@ impl ProbeWidget {
             }
             None => texture_for(frame),
         };
+        let built = texture.is_some();
         *imp.texture.borrow_mut() = texture;
+        if built {
+            imp.new_frames.set(imp.new_frames.get() + 1);
+        }
     }
 
     fn draw(&self, snapshot: &gtk::Snapshot) {
@@ -231,6 +300,13 @@ impl ProbeWidget {
         }
 
         let imp = self.imp();
+        // 黑底：和生产控件一样自己补 letterbox 背景。没有纹理时至少是黑的，
+        // 不会让人分不清"没出帧"和"窗口没画"。
+        snapshot.append_color(
+            &gtk::gdk::RGBA::new(0.0, 0.0, 0.0, 1.0),
+            &gtk::graphene::Rect::new(0.0, 0.0, width, height),
+        );
+
         if let Some(texture) = imp.texture.borrow().as_ref() {
             let (tw, th) = (texture.width() as f32, texture.height() as f32);
             let scale = (width / tw).min(height / th);
@@ -333,6 +409,39 @@ fn dmabuf_identity(fd: std::os::fd::RawFd) -> Option<(u64, u64)> {
     let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
     let meta = file.metadata().ok()?;
     Some((meta.dev(), meta.ino()))
+}
+
+/// 视频比例在画布里的内接矩形（物理像素）。和 `core::source::fit_size` 同一套算法。
+fn fit_inscribed(aspect: Option<f32>, width: f32, height: f32) -> (u32, u32) {
+    let Some(aspect) = aspect.filter(|aspect| *aspect > 0.0) else {
+        return (
+            width.round().max(1.0) as u32,
+            height.round().max(1.0) as u32,
+        );
+    };
+    let (w, h) = if width / height > aspect {
+        (height * aspect, height)
+    } else {
+        (width, width / aspect)
+    };
+    (w.round().max(1.0) as u32, h.round().max(1.0) as u32)
+}
+
+/// `PROBE_CAP=WxH`：按比例把导出面积压到上限以内（`(0,0)` = 不限）。
+///
+/// 这是整条链路最便宜的一刀：引擎渲染 → 导出 dma-buf → 宿主导入 → 合成器 blit，
+/// 每一段都正比于像素数。全屏 4K 源导出 2560×1600 是 1080p 的 2 倍面积。
+fn cap_pixels(width: u32, height: u32, cap: (u32, u32)) -> (u32, u32) {
+    let cap = cap.0 as u64 * cap.1 as u64;
+    let pixels = width as u64 * height as u64;
+    if cap == 0 || pixels <= cap {
+        return (width, height);
+    }
+    let k = (cap as f32 / pixels as f32).sqrt();
+    (
+        ((width as f32 * k).floor()).max(1.0) as u32,
+        ((height as f32 * k).floor()).max(1.0) as u32,
+    )
 }
 
 fn window_size() -> (i32, i32) {

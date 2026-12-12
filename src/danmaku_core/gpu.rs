@@ -51,8 +51,6 @@ struct DanmakuGpu {
     vertices: Option<wgpu::Buffer>,
     vertex_bytes: u64,
     atlas_version: u64,
-    gpu_probe: bool,
-    last_log: std::time::Instant,
     render_count: u64,
 }
 
@@ -75,8 +73,6 @@ impl DanmakuGpu {
             vertices: None,
             vertex_bytes: 0,
             atlas_version: u64::MAX,
-            gpu_probe: std::env::var_os("NSH_ERIKA_DANMAKU_GPU_PROBE").is_some(),
-            last_log: std::time::Instant::now(),
             render_count: 0,
         }
     }
@@ -196,9 +192,10 @@ impl DanmakuGpu {
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
     ) {
-        let recreate = self.atlas.as_ref().is_none_or(|current| {
-            current.width != atlas.width || current.height != atlas.height
-        });
+        let recreate = self
+            .atlas
+            .as_ref()
+            .is_none_or(|current| current.width != atlas.width || current.height != atlas.height);
         if recreate {
             let make = |label: &str| {
                 device.create_texture(&wgpu::TextureDescriptor {
@@ -212,8 +209,7 @@ impl DanmakuGpu {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::R8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 })
             };
@@ -306,9 +302,6 @@ impl DanmakuGpu {
 
 impl GpuRenderer for DanmakuGpu {
     fn prepare(&mut self, cx: &GpuContext<'_>) {
-        if self.gpu_probe {
-            eprintln!("[gpu-probe] prepare");
-        }
         self.ensure_sampler(cx.device());
     }
 
@@ -318,15 +311,6 @@ impl GpuRenderer for DanmakuGpu {
 
     fn render(&mut self, frame: &mut GpuFrame<'_>) {
         self.render_count += 1;
-        if self.gpu_probe && self.render_count <= 3 {
-            eprintln!(
-                "[gpu-probe] render #{} {}x{} format={:?}",
-                self.render_count,
-                frame.width(),
-                frame.height(),
-                frame.format(),
-            );
-        }
         let format = frame.format();
         let (width, height) = (frame.width(), frame.height());
         let target = frame.target().clone();
@@ -386,18 +370,6 @@ impl GpuRenderer for DanmakuGpu {
             }
         }
 
-        if self.gpu_probe && self.last_log.elapsed().as_secs_f32() >= 1.0 {
-            eprintln!(
-                "[gpu-probe] plan={} items={} atlas_version={} vertices={} size={width}x{height}",
-                plan.is_some(),
-                plan.as_ref().map_or(0, |plan| plan.items.len()),
-                plan.as_ref()
-                    .and_then(|plan| plan.atlas.as_ref())
-                    .map_or(0, |atlas| atlas.version),
-                vertices.len(),
-            );
-            self.last_log = std::time::Instant::now();
-        }
         self.ensure_vertices(frame.device(), frame.queue(), &vertices);
         let encoder = frame.encoder();
         {

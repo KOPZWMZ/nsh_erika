@@ -48,6 +48,9 @@ pub(crate) struct ErikaEngine {
     danmaku: Arc<DanmakuSlot>,
     /// 宿主自己画弹幕（`danmaku().set_composited(false)` 之后为 `true`）。
     pub(super) danmaku_overlay: bool,
+    /// 宿主正在烘位图（要渲染计划）。
+    /// 上一次交给宿主的窗口快照（指针比较用）。
+    pub(super) danmaku_last_prepared: Option<crate::core::source::DanmakuWindow>,
     ///  画布尺寸 / DPI
     canvas: Canvas,
     /// 最近一次错误：**只有 [`fail`](Self::fail) 写**
@@ -109,6 +112,7 @@ impl ErikaEngine {
             frames,
             danmaku,
             danmaku_overlay: false,
+            danmaku_last_prepared: None,
             canvas,
             error: None,
             player_events,
@@ -295,6 +299,9 @@ impl ErikaEngine {
     /// 代价：这是一种"按平均帧率切格子"的判据，**VFR（可变帧率）片源**会有轻微偏差
     /// （偶尔多等一格）。真遇到 VFR 再叠"用 `decoded_video_frames` 增量自校正"。
     fn content_due(&mut self) -> bool {
+        if cfg!(target_os = "linux") {
+            return true;
+        }
         let every = self
             .source_interval
             .unwrap_or_else(|| Duration::from_nanos(33_333_333));
@@ -390,7 +397,7 @@ impl ThreadActor for ErikaEngine {
 
             // 0) 独立弹幕层：**每个显示帧**发布一次布局（`render` 就是"这一轮是 DisplayTick"）
             if render {
-                self.publish_danmaku_layout();
+                self.publish_danmaku_state();
             }
             // 1) 出帧
             if render && self.content_due() {

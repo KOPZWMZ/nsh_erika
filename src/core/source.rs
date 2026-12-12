@@ -33,7 +33,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use actor_lite::ActorHandle;
-use erika::danmaku::DanmakuFrameLayout;
 
 use crate::core::cmd::ErikaCmd;
 use crate::core::engine::ErikaEngine;
@@ -341,41 +340,52 @@ impl FrameSlot {
     }
 }
 
-/// 弹幕邮箱：和 [`FrameSlot`] 同构，装的是 erika 算好的**一帧弹幕布局**。
+/// 弹幕邮箱：装的是 presenter 的**规划窗口快照**（和可选的逐字形计划）。
 ///
-/// 为什么是布局不是纹理：erika 的弹幕从来没有独立纹理 —— 它是合成进视频帧里的逐字形
-/// 四边形。独立弹幕层要的东西（哪些条目、什么字、在哪、多大、什么颜色）正是
-/// [`DanmakuFrameLayout`]，`DanmakuTextRasterizer` 那些字形掩码只在 GPU 路径上才需要。
+/// 为什么不是"每帧一发布的结果"：宿主每帧要的是"**这一刻**的布局"，而发布是跨线程的
+/// （引擎线程算完 → UI 线程读），那一跳有排队延迟 —— 宿主偶尔会连续两次读到同一个
+/// `media_time`，重录出来的绘制和上一帧一模一样，**没有变化就没有新帧**，上屏掉一格。
 ///
-/// 两个关键性质：
-///
-/// - **发布频率 ≠ 视频帧率**：引擎在每个显示帧（`DisplayTick`，60Hz）发布一次，视频仍按
-///   内容帧率出帧 —— 弹幕位置是 `media_time` 的纯函数，中间不需要新的视频帧；
-/// - **不设代号**：宿主每个显示帧都要重画，没有"代号变没变"可省；暂停时靠 `media_time`
-///   不变来省（见 [`danmaku_layer`](crate::danmaku_core)）。
+/// 所以发布的是**窗口本身**（`erika` 的 `DfmPreparedLayout` + 它的代号，窗口变了才换）：
+/// 宿主拿它 + **自己读到的** `media_time` 查布局 —— 和旧独立层
+/// "`player.position()` + `frame_layout(position)`"同构。
+/// presenter 交出来的窗口 + 代号（`erika` 那边就是一个二元组）。
+pub(crate) type DanmakuWindow = (Arc<erika::danmaku::DfmPreparedLayout>, u64);
+
 pub(crate) struct DanmakuSlot {
-    frame: Mutex<Option<Arc<DanmakuFrameLayout>>>,
+    /// 普通 `RwLock`：写只发生在换窗口时（约一秒一次），读是每显示帧一次。
+    /// 两个方向都极短，锁竞争可以忽略；比原子指针少一个依赖。
+    prepared: std::sync::RwLock<Option<Arc<DanmakuWindow>>>,
 }
 
 impl DanmakuSlot {
     pub(crate) fn new() -> Self {
         Self {
-            frame: Mutex::new(None),
+            prepared: std::sync::RwLock::new(None),
         }
     }
 
-    /// 引擎侧：写入这一帧的布局；`None` = 清空（换了弹幕源 / 退回合成模式）。
-    pub(crate) fn publish(&self, frame: Option<DanmakuFrameLayout>) {
-        *self.lock() = frame.map(Arc::new);
+    /// 引擎侧：换窗口（`None` = 清空，换了弹幕源 / 退回合成模式）。
+    pub(crate) fn publish_prepared(&self, prepared: Option<Arc<DanmakuWindow>>) {
+        *self
+            .prepared
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = prepared;
     }
 
-    /// 宿主侧：取当前这一帧（`Arc` 克隆，很便宜）。
-    pub(crate) fn current(&self) -> Option<Arc<DanmakuFrameLayout>> {
-        self.lock().clone()
+    pub(crate) fn prepared(&self) -> Option<Arc<DanmakuWindow>> {
+        self.prepared
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<Arc<DanmakuFrameLayout>>> {
-        self.frame.lock().unwrap_or_else(|p| p.into_inner()) // 毒化了继续用
+    /// 清空（退回合成模式 / 换源）。
+    pub(crate) fn clear(&self) {
+        *self
+            .prepared
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
 
@@ -550,7 +560,19 @@ impl ViewSource {
     /// Windows: draw 回调或兜底节拍）。
     ///
     /// 它不是"要一帧"：引擎醒了之后按 `content_due()`（媒体时间 ÷ 内容格子）自己判该不该渲。
+    ///
+    /// **宿主每显示帧必须敲一次**，否则引擎根本不出帧（tick 转得再快也是全黑）。
+    /// 生产路径是 `linux::frames::FrameBinder` 的 tick 回调；`escape-hatch` 下的探针
+    /// （`examples/single_widget_probe.rs`）也用它，所以这里对 `escape-hatch` 可见。
+    #[cfg(feature = "escape-hatch")]
+    pub fn display_tick(&self) {
+        self.wake();
+    }
+    #[cfg(not(feature = "escape-hatch"))]
     pub(crate) fn display_tick(&self) {
+        self.wake();
+    }
+    fn wake(&self) {
         let _ = self.engine.send_cmd(ErikaCmd::DisplayTick);
     }
     /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）。

@@ -133,14 +133,6 @@ pub(crate) enum DanmakuCmd {
     },
     /// 读改写:引擎拿当前 config、改、写回;UI 不用持有整包(否则会互相冲掉)。
     UpdateConfig(Box<dyn FnOnce(&mut DanmakuLayoutConfig) + Send>),
-    /// 预烘一条弹幕的位图（worker 线程上做）。`media_time_micros` 用来取这条弹幕
-    /// 此刻的 x/y；worker 用 erika 的 `render_prepared_plan` 拿到字形掩码后合成 RGBA。
-    BakeItem {
-        item_id: u64,
-        media_time_micros: u64,
-        /// 烘焙倍率（设备像素比，夹在 1.0~2.0）。
-        scale: f32,
-    },
     /// 给 GPU 呈现路径取某一刻的 `DanmakuRenderPlan`（逐字形四边形 + atlas）。
     /// 引擎/栅格器都在 worker 上，所以只能走队列取；render thread 每帧同步等一次。
     RenderPlan {

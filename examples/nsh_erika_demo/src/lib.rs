@@ -25,26 +25,29 @@
 //! 出帧速率**没有设置**：引擎按"片源的内容帧间隔"出帧（媒体时间 ÷ 格子 的整数商），
 //! 宿主只负责每显示帧敲一次门。② 的控制条上有 `上屏/解码/白渲` 三个读数观察这个过程。
 //!
-//! 弹幕三条路，**默认走引擎驱动的独立层（overlay）**，要对照就换 `NSH_ERIKA_DANMAKU_MODE`：
+//! 弹幕有三条路，一个开关选（**当前默认 engine**，为了量性能）：
 //!
 //! ```sh
-//! # ① 默认（overlay）：布局/窗口/图集都在 presenter 里，宿主只用 NSH Canvas 画
-//! #    （控制仍然走 player.danmaku()，没有第二份弹幕状态）
-//! TEST_VIDEO=... TEST_DANMAKU=... cargo run --release
-//!
-//! # ② 引擎合成：presenter 把弹幕画进视频帧（弹幕速率 = 内容速率）
-//! NSH_ERIKA_DANMAKU_MODE=engine TEST_VIDEO=... TEST_DANMAKU=... cargo run --release
-//!
-//! # ③ 旧的独立层（自己的布局 worker + PNG 烘焙），留作 A/B
-//! NSH_ERIKA_DANMAKU_MODE=canvas TEST_VIDEO=... TEST_DANMAKU=... cargo run --release
+//! TEST_VIDEO=... TEST_DANMAKU=... nsh run                                  # 默认：Android=overlay，其它=engine
+//! NSH_ERIKA_DANMAKU_MODE=engine TEST_VIDEO=... TEST_DANMAKU=... nsh run    # 引擎合成
+//! NSH_ERIKA_DANMAKU_MODE=overlay TEST_VIDEO=... TEST_DANMAKU=... nsh run   # 宿主自绘
+//! NSH_ERIKA_DANMAKU_MODE=session TEST_VIDEO=... TEST_DANMAKU=... nsh run   # 旧独立层
+//! TEST_VIDEO=... TEST_DANMAKU=off nsh run                                  # 不挂弹幕
 //! ```
 //!
-//! ③ 的观测开关：`NSH_ERIKA_DANMAKU_PROBE=1`（每秒一行 `frames/redraws/max_items`）、
-//! `NSH_ERIKA_DANMAKU_TEXT=fill`（不画描边，Linux 上便宜一个量级，用来分离描边成本）。
+//! **默认按平台分**：Android 用 `overlay`，其它平台用 `engine`。
+//!
+//! - **overlay（`danmaku_overlay`）**：presenter 只算布局/窗口，宿主用 NSH Canvas 按显示帧画
+//!   —— 视频按内容帧率出帧，弹幕保持 60Hz；
+//! - **engine**：presenter 把弹幕合成进帧里（弹幕随内容帧率推进，24/25fps 片源上会一顿一顿）；
+//! - **session（`danmaku_layer` + `ErikaDanmakuSession`）**：旧的独立层，自带布局 worker。
+//!
+//! 性能探针：这次构建**无条件**每 2 秒写一行 `[phase]` 到 app 的 cache 目录
+//! （`nsh-erika-phase-<pid>.txt`），同时 `log::info!` 一份。
 
 use std::time::Duration;
 
-use nsh_base::{button, nav_page, nav_stack, theme};
+use nsh_base::{button, theme};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 use nsh_erika::simple::{CommandRequest, VideoCommand};
@@ -289,46 +292,12 @@ pub fn LifecyclePage() -> impl IntoElement {
     )
 }
 
-/// 对照实验：只在视频上叠一个 60fps 的纯 Canvas 动画（无文字、无弹幕）。
-///
-/// ```sh
-/// NSH_ERIKA_OVERLAY_PROBE=1 TEST_DANMAKU=off TEST_VIDEO=... cargo run --release
-/// ```
-fn overlay_probe() -> impl IntoElement {
-    let tick = signal(0_u64);
-    let size = signal(Size::<Points>::default());
-
-    spawn(async move {
-        // 固定 60Hz：和弹幕层同一条呈现路径，只是内容退化成矩形。
-        let interval = Duration::from_nanos(16_666_667);
-        let mut last: Option<std::time::Instant> = None;
-        loop {
-            next_frame().await;
-            let now = std::time::Instant::now();
-            if last.is_some_and(|last| now.duration_since(last) < interval) {
-                continue;
-            }
-            last = Some(now);
-            tick.update(|n| *n += 1);
-        }
-    });
-
-    canvas(move || {
-        let n = tick.get();
-        let Size { width, height } = size.get();
-        let w = width.0.max(1.0);
-        let h = height.0.max(1.0);
-        let x = (n as f32 * 8.0) % w;
-        let y = h * 0.2;
-        Painter::new()
-            .fill_color(nsh_core::color::hsla(0.0, 0.8, 0.5, 0.65))
-            .fill_rect(px(x), px(y), px(120.0), px(48.0))
-    })
-    .absolute()
-    .inset_0()
-    .pointer_events(PointerEvents::None)
-    .on_layout(move |bounds: &Bounds<Points>| size.set(bounds.size))
-}
+/// 没设 `NSH_ERIKA_DANMAKU_MODE` 时的默认模式：Android 宿主自绘，其余引擎合成。
+const DEFAULT_DANMAKU_MODE: &str = if cfg!(target_os = "android") {
+    "overlay"
+} else {
+    "engine"
+};
 
 /// ② 外部句柄 + 控制条：句柄在页面里建，控制条直接调它的方法。
 #[component]
@@ -336,57 +305,38 @@ pub fn ExternalPage() -> impl IntoElement {
     let pages = use_context::<Pages>().expect("App 应该 provide 了 Pages");
     let src = test_video();
     let danmaku_uri = test_danmaku();
-    let overlay_probe_enabled = std::env::var("NSH_ERIKA_OVERLAY_PROBE")
-        .is_ok_and(|value| !value.is_empty() && value != "0");
-    // Linux 的 wgpu 呈现实验：`NSH_ERIKA_DANMAKU_RENDERER=wgpu`。
-    let wgpu_danmaku = std::env::var("NSH_ERIKA_DANMAKU_RENDERER")
-        .is_ok_and(|value| value.eq_ignore_ascii_case("wgpu"));
-    if wgpu_danmaku {
-        eprintln!("[demo] 弹幕呈现 = wgpu_view");
-    }
-    // 临时诊断：把视频舞台包进 koplay 那套 nav_stack/nav_page（Screen + backdrop），
-    // 用来复现"同样的片源/窗口，demo 60 顺、koplay 60 跳"的宿主层差异。
-    //   NSH_ERIKA_NAV_PROBE=1      → nav_stack + 1 页
-    //   NSH_ERIKA_NAV_PROBE=multi  → nav_stack + 3 个空页 + 播放页（模拟 koplay 的多页面栈）
-    let nav_probe = std::env::var("NSH_ERIKA_NAV_PROBE").ok();
-    let nav_probe_enabled = nav_probe
-        .as_deref()
-        .is_some_and(|value| !value.is_empty() && value != "0");
-    let nav_probe_multi = nav_probe
-        .as_deref()
-        .is_some_and(|value| value.eq_ignore_ascii_case("multi"));
-    if nav_probe_enabled {
-        eprintln!(
-            "[demo] nav probe = {}（Screen/backdrop）",
-            if nav_probe_multi {
-                "nav_stack + 3 pages"
-            } else {
-                "nav_stack + 1 page"
-            }
-        );
-    }
-    // 弹幕三条路，对照用：
-    // - **默认（canvas）**：独立布局 worker + 兄弟 NSH Canvas —— 独立弹幕层，60Hz 自己画；
-    // - 不设 / `overlay`（**默认**）：引擎驱动的独立层 —— 布局由 presenter 算、宿主只用
-    //   NSH Canvas 画（没有第二份弹幕状态，阴影/描边跟着引擎配置走）；
-    // - `canvas`：旧的独立层（自己的布局 worker + PNG 烘焙），留作 A/B；
-    // - `engine`：presenter 把弹幕合成进视频帧（弹幕速率 = 内容速率）。
+    // 弹幕三条路：默认 engine（presenter 合成）；`overlay` 宿主自绘；`session` 旧独立层。
     //
-    // ⚠️ Android 上**没有环境变量**（app 由 zygote 拉起），所以那边这条开关只能用
-    // 系统属性 / 应用内设置；默认值就是为了让电视上不用设任何东西也走这条新路。
-    let danmaku_mode = std::env::var("NSH_ERIKA_DANMAKU_MODE").unwrap_or_default();
-    let engine_overlay = danmaku_mode.is_empty() || danmaku_mode.eq_ignore_ascii_case("overlay");
-    let canvas_danmaku = danmaku_mode.eq_ignore_ascii_case("canvas");
-    eprintln!(
-        "[demo] 弹幕模式 = {}",
-        if engine_overlay {
-            "overlay（引擎布局 + canvas 绘制，默认）"
-        } else if canvas_danmaku {
-            "canvas（旧独立层，A/B 用）"
-        } else {
-            "engine（presenter 合成）"
-        }
-    );
+    // Android 上没法设环境变量（app 由 zygote 拉起），所以除了环境变量，还读两个地方：
+    // app cache（桌面/可写时）和外部私有目录：
+    //   adb shell 'echo overlay > /sdcard/Android/data/<pkg>/files/nsh-erika-mode'
+    // 改完重启 app 生效。
+    let danmaku_mode = std::env::var("NSH_ERIKA_DANMAKU_MODE")
+        .ok()
+        .or_else(|| {
+            let base = nsh_core::cache_dir()?;
+            std::fs::read_to_string(base.join("nsh-erika-mode"))
+                .ok()
+                .map(|mode| mode.trim().to_owned())
+        })
+        .or_else(|| {
+            ["/storage/emulated/0", "/sdcard"].iter().find_map(|root| {
+                let text = std::fs::read_to_string(format!(
+                    "{root}/Android/data/com.example.nsh_erika_demo/files/nsh-erika-mode"
+                ))
+                .ok()?;
+                let text = text.trim().to_owned();
+                (!text.is_empty()).then_some(text)
+            })
+        })
+        // 没有显式指定时的默认：**Android 走宿主自绘，其它平台走引擎合成**。
+        //
+        // Android（电视盒子）上视频通常是 24/25/30fps：合成进帧会让弹幕按内容帧率推进，
+        // 明显一顿一顿；宿主自绘则保持 60Hz。Linux 上引擎合成很便宜，保持原路对照。
+        .unwrap_or_else(|| DEFAULT_DANMAKU_MODE.to_owned());
+    eprintln!("[demo] 弹幕模式 = {danmaku_mode}");
+    let session_layer = danmaku_mode.eq_ignore_ascii_case("session");
+    let host_overlay = danmaku_mode.eq_ignore_ascii_case("overlay");
     let root = view().flex_col().flex_1().bg(move || theme().background);
     let back = {
         let pages = pages;
@@ -475,32 +425,23 @@ pub fn ExternalPage() -> impl IntoElement {
         }
     });
 
-    // 给 canvas 模式建独立布局 worker；engine 模式不建，直接用 presenter 的轨。
-    // 对照实验只画 Canvas 矩形，不需要弹幕 worker。
-    let canvas_layer = if overlay_probe_enabled || !canvas_danmaku {
-        None
-    } else {
-        match nsh_erika::ErikaDanmakuSession::create() {
-            Ok(layer) => Some(layer),
-            Err(error) => {
-                eprintln!("[demo] 独立弹幕层起不来，退回 presenter 合成: {error}");
-                None
-            }
-        }
-    };
-
     // 打开 + 起播（命令进队列，立刻返回）
+    // 旧独立层：自己的布局 worker（对照用）。
+    let session = session_layer
+        .then(|| nsh_erika::ErikaDanmakuSession::create().ok())
+        .flatten();
+
     player.open(nsh_erika::MediaRequest::new(src.clone()));
     player.play();
-    if !overlay_probe_enabled && danmaku_uri != "off" && !danmaku_uri.is_empty() {
-        if let Some(layer) = &canvas_layer {
-            // 旧独立层接管弹幕：关掉 presenter 的合成，否则会画两遍。
-            player.danmaku().set_enabled(false);
-            layer.add_track(danmaku_uri, "弹幕");
-        } else {
-            // 引擎侧（合成模式或 overlay 模式都一样）：弹幕只有一个真相源。
-            // overlay 模式下 `danmaku_overlay` 自己会 `set_composited(false)`。
-            player.danmaku().add_track(danmaku_uri, "弹幕");
+    if danmaku_uri != "off" && !danmaku_uri.is_empty() {
+        match &session {
+            // 旧独立层接管：关掉 presenter 的弹幕，否则会画两遍。
+            Some(layer) => {
+                player.danmaku().set_enabled(false);
+                layer.add_track(danmaku_uri, "弹幕");
+            }
+            // overlay：只有一个真相源，`danmaku_overlay` 自己会关掉合成。
+            None => player.danmaku().add_track(danmaku_uri, "弹幕"),
         }
     }
 
@@ -596,7 +537,7 @@ pub fn ExternalPage() -> impl IntoElement {
                 fps_line.set(format!(
                     "上屏 {presented:.1}/s · 解码 {decoded:.1}/s · 白渲 {wasted:.1}/s"
                 ));
-                // TEMP-PROBE（2026-12-12）：同一份读数也进日志，A/B 脚本可解析。
+                // 同一份读数也进日志（`NSH_ERIKA_FPS_LOG=1`），脚本可解析。
                 if std::env::var_os("NSH_ERIKA_FPS_LOG").is_some() {
                     eprintln!("[demo] {}", fps_line.get());
                 }
@@ -633,112 +574,26 @@ pub fn ExternalPage() -> impl IntoElement {
     // ⚠️ 叠层要放进**按视频宽高比算好尺寸的那个盒子**里，而不是放在舞台上：
     // 舞台含黑边（letterbox），放在舞台上弹幕会飘到黑边里，而且 `set_viewport` 会拿到
     // 整个舞台尺寸 → 排版按错的高度算。放进去以后 `inset_0` 正好等于视频矩形。
-    let stage: AnyElement = if overlay_probe_enabled {
-        view()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .on_layout(move |bounds: &Bounds<Points>| stage_size.set(bounds.size))
-            .child(
-                view()
-                    .w(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).0)))
-                    .h(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).1)))
-                    .child(video)
-                    .child(overlay_probe()), // 自己 absolute().inset_0()
-            )
-            .into_element()
-    } else if engine_overlay {
-        view()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .on_layout(move |bounds: &Bounds<Points>| stage_size.set(bounds.size))
-            .child(
-                view()
-                    .relative()
-                    .w(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).0)))
-                    .h(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).1)))
-                    .child(video)
-                    .child(nsh_erika::danmaku_overlay(player.clone())),
-            )
-            .into_element()
-    } else if let Some(layer) = canvas_layer {
-        let layer_element: AnyElement = if wgpu_danmaku {
-            #[cfg(target_os = "linux")]
-            {
-                view()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .w(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).0)))
-                    .h(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).1)))
-                    .child(nsh_erika::danmaku_gpu_layer(player.clone(), layer))
-                    .into_element()
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                nsh_erika::danmaku_layer(player.clone(), layer).into_element()
-            }
-        } else {
-            nsh_erika::danmaku_layer(player.clone(), layer).into_element()
-        };
-        view()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .on_layout(move |bounds: &Bounds<Points>| stage_size.set(bounds.size))
-            .child(
-                view()
-                    .relative()
-                    .w(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).0)))
-                    .h(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).1)))
-                    .child(video)
-                    .child(layer_element),
-            )
-            .into_element()
-    } else {
-        view()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .on_layout(move |bounds: &Bounds<Points>| stage_size.set(bounds.size))
-            .child(
-                view()
-                    .w(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).0)))
-                    .h(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).1)))
-                    .child(video),
-            )
-            .into_element()
+    let danmaku: Option<AnyElement> = match session {
+        Some(layer) => Some(nsh_erika::danmaku_layer(player.clone(), layer).into_element()),
+        None if host_overlay => Some(nsh_erika::danmaku_overlay(player.clone()).into_element()),
+        // engine 模式：不加任何层，弹幕由 presenter 合成进帧里。
+        None => None,
     };
-    // 复现 koplay：视频在 Screen 里（nav_stack/nav_page），而不是直接挂 window content。
-    let stage = if nav_probe_enabled {
-        let stack = nav_stack().flex_1();
-        let stack = if nav_probe_multi {
-            stack
-                .child(
-                    nav_page()
-                        .key("probe-home")
-                        .child(view().flex_1().bg(move || theme().background)),
-                )
-                .child(
-                    nav_page()
-                        .key("probe-browse")
-                        .child(view().flex_1().bg(move || theme().background)),
-                )
-                .child(
-                    nav_page()
-                        .key("probe-detail")
-                        .child(view().flex_1().bg(move || theme().background)),
-                )
-        } else {
-            stack
-        };
-        stack
-            .child(nav_page().key("probe-play").child(stage))
-            .into_element()
-    } else {
-        stage.into_element()
-    };
+    let stage: AnyElement = view()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .on_layout(move |bounds: &Bounds<Points>| stage_size.set(bounds.size))
+        .child(
+            view()
+                .relative()
+                .w(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).0)))
+                .h(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).1)))
+                .child(video)
+                .child(danmaku),
+        )
+        .into_element();
 
     root.child(stage).child(
         bar()

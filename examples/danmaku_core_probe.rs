@@ -23,7 +23,11 @@ fn main() -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    println!("tracks={} prepared={}", layer.state().tracks.len(), layer.frame_layout(Duration::from_secs(1)).is_some());
+    println!(
+        "tracks={} prepared={}",
+        layer.state().tracks.len(),
+        layer.frame_layout(Duration::from_secs(1)).is_some()
+    );
 
     for time in [1_u64, 5, 10] {
         let Some(frame) = layer.frame_layout(Duration::from_secs(time)) else {

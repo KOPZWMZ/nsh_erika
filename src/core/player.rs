@@ -313,7 +313,7 @@ impl ErikaPlayer {
         ErikaDanmaku::new(self.id, self.engine.clone())
     }
 
-    /// 引擎算好的**这一帧弹幕布局**（独立弹幕层读它，`danmaku_layer` 内部就用这个）。
+    /// 引擎算好的**这一帧弹幕布局**（`danmaku_layout()` 的返回值，独立弹幕层用窗口快照自己查）。
     ///
     /// 前提是宿主已经接管绘制：[`ErikaDanmaku::set_composited`]`(false)`。合成模式（默认）
     /// 下引擎不发布，这里永远是 `None`。
@@ -322,7 +322,15 @@ impl ErikaPlayer {
     /// `opacity` / `outline_width` …），坐标在 [`DanmakuFrameLayout::viewport`] 的像素空间
     /// ——也就是**视频画面矩形**，和引擎合成时用的是同一个视口。
     pub fn danmaku_layout(&self) -> Option<Arc<erika::danmaku::DanmakuFrameLayout>> {
-        self.danmaku.current()
+        let window = self.danmaku.prepared()?;
+        Some(Arc::new(window.0.frame_layout(self.position(), window.1)))
+    }
+
+    /// 规划窗口 + 代号：宿主每帧用它 + **自己读到的** `media_time` 查布局。
+    pub(crate) fn danmaku_prepared(&self) -> Option<(Arc<erika::danmaku::DfmPreparedLayout>, u64)> {
+        self.danmaku
+            .prepared()
+            .map(|window| (window.0.clone(), window.1))
     }
 
     /// 字幕句柄:样式(外观 / 版面)与延迟的读写。

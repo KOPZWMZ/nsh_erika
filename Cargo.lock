@@ -2321,7 +2321,6 @@ dependencies = [
  "nsh-platform-android",
  "nsh-platform-linux",
  "nsh-platform-windows",
- "png 0.17.16",
  "serde_json",
 ]
 

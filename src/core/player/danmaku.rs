@@ -95,7 +95,7 @@ impl ErikaDanmaku {
     }
 
     /// 弹幕**要不要烧进视频帧**。`false` = 宿主自己画（见
-    /// [`danmaku_layer`](crate::danmaku_layer)），引擎只把布局交出来。
+    /// [`danmaku_overlay`](crate::danmaku_overlay)），引擎只把布局交出来。
     ///
     /// 和 [`set_enabled`](Self::set_enabled) 是两件事：关掉合成**不会**停掉排版、窗口规划
     /// 和字形图集，它们照旧跟着播放推进 —— 否则独立层就没东西可画了。
