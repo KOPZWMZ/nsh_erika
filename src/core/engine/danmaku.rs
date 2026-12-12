@@ -20,6 +20,13 @@ impl ErikaEngine {
     pub(super) fn on_danmaku(&mut self, cmd: DanmakuCmd, ctx: &ActorContext<Self>) {
         match cmd {
             DanmakuCmd::Enabled(on) => self.presenter.set_danmaku_enabled(on),
+            DanmakuCmd::Composited(composited) => {
+                // 上游只关"合成进帧里"，排版 / 规划 / 图集照旧跟随播放 —— 这正是宿主要的那一半。
+                self.presenter.set_danmaku_composited(composited);
+                self.danmaku_overlay = !composited;
+                // 立刻对齐一次：切到独立层时别让第一帧空着，切回合成时把邮箱清掉。
+                self.publish_danmaku_layout();
+            }
             DanmakuCmd::AddTrack { uri, name } => self.add_danmaku_track(uri, name, ctx),
             DanmakuCmd::UpdateConfig(f) => {
                 // 读改写：UI 不用持有整份 config，也就不会把别的字段冲掉
@@ -55,6 +62,9 @@ impl ErikaEngine {
                 }
             }
             DanmakuCmd::SetViewport { .. } => {}
+            // 位图烘焙 / GPU plan 只属于独立层；presenter 合成路径用不到。
+            DanmakuCmd::BakeItem { .. } => {}
+            DanmakuCmd::RenderPlan { .. } => {}
             DanmakuCmd::GlobalOffset(offset_micros) => {
                 self.presenter.set_danmaku_global_offset(offset_micros)
             }
@@ -67,6 +77,21 @@ impl ErikaEngine {
     /// 而 `read_uri_to_end` 对文件和 http 是同一套接口 —— 两条路必须行为一致。
     ///
     /// 解析在引擎线程上做,所以大文件(十万条 B 站 XML,几百毫秒)不会卡 UI。
+    /// 独立弹幕层：把 erika 算好的这一帧布局发布给宿主（每个显示帧一次）。
+    ///
+    /// **布局是 `media_time` 的纯函数**（窗口内二分 + 算 x），所以这里不碰解码、不要求新的
+    /// 视频帧：视频仍按 `content_due()` 出帧（24fps），弹幕按显示帧走（60Hz）。
+    /// 合成模式下没人读这格邮箱，直接返回 —— 不发就是零成本。
+    pub(super) fn publish_danmaku_layout(&mut self) {
+        if !self.danmaku_overlay {
+            return;
+        }
+        let layout = self
+            .presenter
+            .danmaku_frame_layout(self.presenter.media_time());
+        self.danmaku.publish(layout);
+    }
+
     fn add_danmaku_track(&mut self, uri: String, name: String, ctx: &ActorContext<Self>) {
         let parsed = erika::source::read_uri_to_end(&uri)
             .map_err(|error| format!("读取弹幕源失败: {error}"))

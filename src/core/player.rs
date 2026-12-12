@@ -86,9 +86,9 @@ use crate::core::engine::ErikaEngine;
 use crate::core::registry::resolve;
 use crate::core::session::{ErikaSession, RESIDENT_SESSION};
 
-use crate::core::source::FrameCounters;
 #[cfg(feature = "escape-hatch")]
 use crate::core::source::ViewSource;
+use crate::core::source::{DanmakuSlot, FrameCounters};
 
 use crate::events::{ErikaEventsListener, ErikaProgressListener, ErikaStatusListener};
 
@@ -211,6 +211,8 @@ pub struct ErikaPlayer {
     pub(crate) id: u64,
     pub(crate) player: Player,
     pub(crate) engine: ActorHandle<ErikaEngine>,
+    /// 独立弹幕层的邮箱（引擎写、UI 读）。合成模式下里面一直是 `None`。
+    pub(crate) danmaku: Arc<DanmakuSlot>,
     /// 所有权票据：**只有 `new()` 产出的句柄带**，组件内部自建的没有。
     /// 组件挂载时 `adopt()` 把它取走 —— 从此关机权归组件。
     pub(crate) session: Option<Arc<Mutex<Option<ErikaSession>>>>,
@@ -270,6 +272,7 @@ impl ErikaPlayer {
             id: session.id,
             player: session.player.clone(),
             engine: session.engine.clone(),
+            danmaku: session.danmaku.clone(),
             session: Some(Arc::new(Mutex::new(Some(session)))),
         })
     }
@@ -286,6 +289,7 @@ impl ErikaPlayer {
             id: session.id,
             player: session.player.clone(),
             engine: session.engine.clone(),
+            danmaku: session.danmaku.clone(),
             session: None, // 无票：组件只显示，不关机
         })
     }
@@ -307,6 +311,18 @@ impl ErikaPlayer {
     /// 每次调用返回一个新的句柄值（内部只做一次 Arc 加一），可以直接被 UI 闭包捕获。
     pub fn danmaku(&self) -> ErikaDanmaku {
         ErikaDanmaku::new(self.id, self.engine.clone())
+    }
+
+    /// 引擎算好的**这一帧弹幕布局**（独立弹幕层读它，`danmaku_layer` 内部就用这个）。
+    ///
+    /// 前提是宿主已经接管绘制：[`ErikaDanmaku::set_composited`]`(false)`。合成模式（默认）
+    /// 下引擎不发布，这里永远是 `None`。
+    ///
+    /// 内容是 `media_time` 那一刻的可见条目（`text` / `x` / `y` / `font_size` / `color` /
+    /// `opacity` / `outline_width` …），坐标在 [`DanmakuFrameLayout::viewport`] 的像素空间
+    /// ——也就是**视频画面矩形**，和引擎合成时用的是同一个视口。
+    pub fn danmaku_layout(&self) -> Option<Arc<erika::danmaku::DanmakuFrameLayout>> {
+        self.danmaku.current()
     }
 
     /// 字幕句柄:样式(外观 / 版面)与延迟的读写。

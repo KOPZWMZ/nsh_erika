@@ -314,7 +314,9 @@ pub use core::session::ErikaSession;
 ///
 /// 和 `ErikaVideo` 自带的弹幕合成是两条路，**不要同时用**：独立模式请
 /// `player.danmaku().set_enabled(false)`，再把这个层盖在画面上。
-pub use danmaku_core::{ErikaDanmakuSession, danmaku_layer};
+pub use danmaku_core::{ErikaDanmakuSession, danmaku_layer, danmaku_overlay};
+#[cfg(target_os = "linux")]
+pub use danmaku_core::danmaku_gpu_layer;
 
 /// 原生控件名。
 ///

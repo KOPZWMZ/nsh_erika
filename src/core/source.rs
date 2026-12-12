@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use actor_lite::ActorHandle;
+use erika::danmaku::DanmakuFrameLayout;
 
 use crate::core::cmd::ErikaCmd;
 use crate::core::engine::ErikaEngine;
@@ -120,13 +121,13 @@ pub(crate) fn export_size(aspect: Option<f32>, width: u32, height: u32) -> (u32,
     let (mut w, mut h) = (width.round().max(1.0), height.round().max(1.0));
 
     // 超过上限就**按比例**整体缩到线上（保住宽高比，至少 1px）
-    // let pixels = w as u64 * h as u64;
-    // let cap = EXPORT_PIXEL_CAP;
-    // if pixels > cap {
-    //     let k = (cap as f32 / pixels as f32).sqrt();
-    //     w = (w * k).floor().max(1.0);
-    //     h = (h * k).floor().max(1.0);
-    // }
+    let pixels = w as u64 * h as u64;
+    let cap = EXPORT_PIXEL_CAP;
+    if pixels > cap {
+        let k = (cap as f32 / pixels as f32).sqrt();
+        w = (w * k).floor().max(1.0);
+        h = (h * k).floor().max(1.0);
+    }
     (w as u32, h as u32)
 }
 
@@ -337,6 +338,44 @@ impl FrameSlot {
 
     fn lock(&self) -> MutexGuard<'_, Option<Arc<FrameImage>>> {
         self.texture.lock().unwrap_or_else(|p| p.into_inner()) // 毒化了继续用
+    }
+}
+
+/// 弹幕邮箱：和 [`FrameSlot`] 同构，装的是 erika 算好的**一帧弹幕布局**。
+///
+/// 为什么是布局不是纹理：erika 的弹幕从来没有独立纹理 —— 它是合成进视频帧里的逐字形
+/// 四边形。独立弹幕层要的东西（哪些条目、什么字、在哪、多大、什么颜色）正是
+/// [`DanmakuFrameLayout`]，`DanmakuTextRasterizer` 那些字形掩码只在 GPU 路径上才需要。
+///
+/// 两个关键性质：
+///
+/// - **发布频率 ≠ 视频帧率**：引擎在每个显示帧（`DisplayTick`，60Hz）发布一次，视频仍按
+///   内容帧率出帧 —— 弹幕位置是 `media_time` 的纯函数，中间不需要新的视频帧；
+/// - **不设代号**：宿主每个显示帧都要重画，没有"代号变没变"可省；暂停时靠 `media_time`
+///   不变来省（见 [`danmaku_layer`](crate::danmaku_core)）。
+pub(crate) struct DanmakuSlot {
+    frame: Mutex<Option<Arc<DanmakuFrameLayout>>>,
+}
+
+impl DanmakuSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            frame: Mutex::new(None),
+        }
+    }
+
+    /// 引擎侧：写入这一帧的布局；`None` = 清空（换了弹幕源 / 退回合成模式）。
+    pub(crate) fn publish(&self, frame: Option<DanmakuFrameLayout>) {
+        *self.lock() = frame.map(Arc::new);
+    }
+
+    /// 宿主侧：取当前这一帧（`Arc` 克隆，很便宜）。
+    pub(crate) fn current(&self) -> Option<Arc<DanmakuFrameLayout>> {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<Arc<DanmakuFrameLayout>>> {
+        self.frame.lock().unwrap_or_else(|p| p.into_inner()) // 毒化了继续用
     }
 }
 

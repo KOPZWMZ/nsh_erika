@@ -15,6 +15,8 @@ serde_json = "1"
 actor-lite = "0.1.2"
 crossbeam-channel = "0.5"
 libc = "0.2.191"
+# 位图缓存：把 erika 的字形掩码合成成 RGBA 后编码成 PNG。
+png = "0.17"
 
 # liberika 的播放内核（解码 / 同步 / 字幕 / 弹幕 / 音频）。
 # 默认 feature（libass 字幕、内嵌 fallback 字体、ArtCNN）必须留着；
@@ -36,7 +38,10 @@ erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.9", feature
 escape-hatch = []
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.9", default-features = false }
+nsh-platform-linux = { version = "0.9", default-features = false, features = ["shader"] }
+# Linux 的 wgpu 弹幕呈现实验：gpu_view + GpuRenderer；Android 后端还没实现。
+nsh-gpu = "0.9"
+bytemuck = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "0.9", default-features = false }
@@ -102,4 +107,4 @@ members = ["examples/nsh_erika_demo"]
 # "path override … has altered the original list of dependencies" 警告，而且配置不入 git，
 # 别人 clone 下来编不过。`[patch]` 在解析阶段换源，lock 里记的是真实来源。
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.9" }
+wgpu-hal = { path = "../liberika/third_party/wgpu-hal" }

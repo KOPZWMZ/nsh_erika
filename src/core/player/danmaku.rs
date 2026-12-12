@@ -94,6 +94,17 @@ impl ErikaDanmaku {
         let _ = self.engine.send_cmd(ErikaCmd::Danmaku(cmd));
     }
 
+    /// 弹幕**要不要烧进视频帧**。`false` = 宿主自己画（见
+    /// [`danmaku_layer`](crate::danmaku_layer)），引擎只把布局交出来。
+    ///
+    /// 和 [`set_enabled`](Self::set_enabled) 是两件事：关掉合成**不会**停掉排版、窗口规划
+    /// 和字形图集，它们照旧跟着播放推进 —— 否则独立层就没东西可画了。
+    ///
+    /// ⚠️ 两条路只能开一条：合成模式下宿主不该再画一遍，独立层模式下别让引擎也画。
+    pub fn set_composited(&self, composited: bool) {
+        self.send(DanmakuCmd::Composited(composited));
+    }
+
     /// 弹幕总开关。引擎里做"读改写"(和 erika 自己的 `set_danmaku_enabled` 一致),
     /// 所以不会把别的样式字段冲掉。
     ///

@@ -22,7 +22,7 @@ use crate::core::player::{
     DanmakuDensity, DanmakuFilter, DanmakuPaint, DanmakuPlacement, DanmakuText, SubtitleSnapshot,
 };
 use crate::core::schedule::Schedule;
-use crate::core::source::{Canvas, FrameSlot};
+use crate::core::source::{Canvas, DanmakuSlot, FrameSlot};
 use crate::danmaku::DanmakuSnapshot;
 use crate::state::{ErikaProgress, ErikaStatus};
 
@@ -43,6 +43,11 @@ pub(crate) struct ErikaEngine {
 
     /// 帧邮箱（和句柄共享）：导出成功后写进去，渲染层每帧来拉
     frames: Arc<FrameSlot>,
+    /// 弹幕邮箱（和句柄共享）：**独立弹幕层**开启时，每个显示帧写一次布局。
+    /// 合成模式（默认）下没人读它，所以那时候一次都不写 —— 不白分配。
+    danmaku: Arc<DanmakuSlot>,
+    /// 宿主自己画弹幕（`danmaku().set_composited(false)` 之后为 `true`）。
+    pub(super) danmaku_overlay: bool,
     ///  画布尺寸 / DPI
     canvas: Canvas,
     /// 最近一次错误：**只有 [`fail`](Self::fail) 写**
@@ -94,7 +99,7 @@ pub(crate) struct ErikaEngine {
     pub(super) content_index: Option<u128>,
 }
 impl ErikaEngine {
-    pub(crate) fn new(frames: Arc<FrameSlot>, canvas: Canvas) -> Self {
+    pub(crate) fn new(frames: Arc<FrameSlot>, danmaku: Arc<DanmakuSlot>, canvas: Canvas) -> Self {
         let presenter = new_presenter().unwrap_or_else(|e| panic!("{e}"));
         let player_events = presenter.player().subscribe();
 
@@ -102,6 +107,8 @@ impl ErikaEngine {
         Self {
             presenter,
             frames,
+            danmaku,
+            danmaku_overlay: false,
             canvas,
             error: None,
             player_events,
@@ -381,6 +388,10 @@ impl ThreadActor for ErikaEngine {
             };
             let playing = self.presenter.is_playing() && self.presenter.player().has_open_media();
 
+            // 0) 独立弹幕层：**每个显示帧**发布一次布局（`render` 就是"这一轮是 DisplayTick"）
+            if render {
+                self.publish_danmaku_layout();
+            }
             // 1) 出帧
             if render && self.content_due() {
                 if let Some(reason) = self.pump_frame() {

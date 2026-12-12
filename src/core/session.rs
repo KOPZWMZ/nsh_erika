@@ -9,7 +9,7 @@ use crate::{
     ErikaPlayer,
     core::{
         engine::ErikaEngine,
-        source::{Canvas, FrameSlot, ViewSource},
+        source::{Canvas, DanmakuSlot, FrameSlot, ViewSource},
     },
 };
 /// 进程级引擎（`RESIDENT_ENGINE` 模式用）：第一次访问时创建，之后全程复用。
@@ -29,6 +29,8 @@ pub struct ErikaSession {
     pub(crate) id: u64,
     pub(crate) engine: ActorHandle<ErikaEngine>,
     pub(crate) player: erika::Player,
+    /// 独立弹幕层的邮箱（引擎写、UI 读）。和帧槽一样由会话持有、克隆给引擎。
+    pub(crate) danmaku: Arc<DanmakuSlot>,
 }
 impl ErikaSession {
     /// 建一台引擎。**唯一的所有者**由此产生：`Drop` 时摘表 + 停引擎。
@@ -37,15 +39,17 @@ impl ErikaSession {
     /// 等组件挂载时认领。直接调它意味着你自己负责关机（测试 / 无头脚本）。
     pub fn create() -> Result<Self, String> {
         let frames = Arc::new(FrameSlot::new());
+        let danmaku = Arc::new(DanmakuSlot::new());
         let canvas = Canvas::new();
         let (tx, rx) = std::sync::mpsc::channel();
         // `try_spawn_thread` 把"构造阶段 panic"变成可回传的错误
         // (没有 Vulkan 时 `ErikaEngine::new` 就是在这里炸的)。
         let engine = actor_lite::try_spawn_thread("erika-engine", {
             let frames = frames.clone();
+            let danmaku = danmaku.clone();
             let canvas = canvas.clone();
             move || {
-                let engine = ErikaEngine::new(frames, canvas);
+                let engine = ErikaEngine::new(frames, danmaku, canvas);
                 let player = engine.player_clone();
                 let _ = tx.send(player);
                 engine
@@ -59,7 +63,12 @@ impl ErikaSession {
         let id = crate::core::registry::next_id();
         let source = ViewSource::new(id, frames, canvas, engine.clone());
         crate::core::registry::register(id, source);
-        Ok(Self { id, engine, player })
+        Ok(Self {
+            id,
+            engine,
+            player,
+            danmaku,
+        })
     }
     /// 借出一个**无票**句柄：它永远不能被认领，只用来发命令 / 读状态。
     pub fn player(&self) -> ErikaPlayer {
@@ -67,6 +76,7 @@ impl ErikaSession {
             id: self.id,
             player: self.player.clone(),
             engine: self.engine.clone(),
+            danmaku: self.danmaku.clone(),
             session: None,
         }
     }
