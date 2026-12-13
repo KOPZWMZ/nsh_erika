@@ -23,7 +23,7 @@
 //!
 //! 失败时把文案写进状态（`ErikaStatus::error`）并**之后不再尝试**（`video_unavailable`），
 //! 上一张继续显示。**要不要换别的播放实现由调用者决定** —— 这个库只负责上报。
-
+#[cfg(target_os = "android")]
 use actor_lite::ActorContext;
 
 use super::ErikaEngine;
