@@ -31,7 +31,6 @@
 //! TEST_VIDEO=... TEST_DANMAKU=... nsh run                                  # 默认：Android=overlay，其它=engine
 //! NSH_ERIKA_DANMAKU_MODE=engine TEST_VIDEO=... TEST_DANMAKU=... nsh run    # 引擎合成
 //! NSH_ERIKA_DANMAKU_MODE=overlay TEST_VIDEO=... TEST_DANMAKU=... nsh run   # 宿主自绘
-//! NSH_ERIKA_DANMAKU_MODE=session TEST_VIDEO=... TEST_DANMAKU=... nsh run   # 旧独立层
 //! TEST_VIDEO=... TEST_DANMAKU=off nsh run                                  # 不挂弹幕
 //! ```
 //!
@@ -39,8 +38,7 @@
 //!
 //! - **overlay（`danmaku_overlay`）**：presenter 只算布局/窗口，宿主用 NSH Canvas 按显示帧画
 //!   —— 视频按内容帧率出帧，弹幕保持 60Hz；
-//! - **engine**：presenter 把弹幕合成进帧里（弹幕随内容帧率推进，24/25fps 片源上会一顿一顿）；
-//! - **session（`danmaku_layer` + `ErikaDanmakuSession`）**：旧的独立层，自带布局 worker。
+//! - **engine**：presenter 把弹幕合成进帧里（弹幕随内容帧率推进，24/25fps 片源上会一顿一顿）。
 //!
 //! 性能探针：这次构建**无条件**每 2 秒写一行 `[phase]` 到 app 的 cache 目录
 //! （`nsh-erika-phase-<pid>.txt`），同时 `log::info!` 一份。
@@ -305,7 +303,7 @@ pub fn ExternalPage() -> impl IntoElement {
     let pages = use_context::<Pages>().expect("App 应该 provide 了 Pages");
     let src = test_video();
     let danmaku_uri = test_danmaku();
-    // 弹幕三条路：默认 engine（presenter 合成）；`overlay` 宿主自绘；`session` 旧独立层。
+    // 弹幕两条路：`overlay` 宿主自绘（默认 Android）；`engine` presenter 合成。
     //
     // Android 上没法设环境变量（app 由 zygote 拉起），所以除了环境变量，还读两个地方：
     // app cache（桌面/可写时）和外部私有目录：
@@ -335,7 +333,6 @@ pub fn ExternalPage() -> impl IntoElement {
         // 明显一顿一顿；宿主自绘则保持 60Hz。Linux 上引擎合成很便宜，保持原路对照。
         .unwrap_or_else(|| DEFAULT_DANMAKU_MODE.to_owned());
     eprintln!("[demo] 弹幕模式 = {danmaku_mode}");
-    let session_layer = danmaku_mode.eq_ignore_ascii_case("session");
     let host_overlay = danmaku_mode.eq_ignore_ascii_case("overlay");
     let root = view().flex_col().flex_1().bg(move || theme().background);
     let back = {
@@ -426,23 +423,11 @@ pub fn ExternalPage() -> impl IntoElement {
     });
 
     // 打开 + 起播（命令进队列，立刻返回）
-    // 旧独立层：自己的布局 worker（对照用）。
-    let session = session_layer
-        .then(|| nsh_erika::ErikaDanmakuSession::create().ok())
-        .flatten();
-
     player.open(nsh_erika::MediaRequest::new(src.clone()));
     player.play();
     if danmaku_uri != "off" && !danmaku_uri.is_empty() {
-        match &session {
-            // 旧独立层接管：关掉 presenter 的弹幕，否则会画两遍。
-            Some(layer) => {
-                player.danmaku().set_enabled(false);
-                layer.add_track(danmaku_uri, "弹幕");
-            }
-            // overlay：只有一个真相源，`danmaku_overlay` 自己会关掉合成。
-            None => player.danmaku().add_track(danmaku_uri, "弹幕"),
-        }
+        // 只有一个真相源：presenter。overlay 模式下 `danmaku_overlay` 自己关掉合成。
+        player.danmaku().add_track(danmaku_uri, "弹幕");
     }
 
     // 控制条：句柄 clone 只是引用计数 +1，动作直接调
@@ -574,12 +559,8 @@ pub fn ExternalPage() -> impl IntoElement {
     // ⚠️ 叠层要放进**按视频宽高比算好尺寸的那个盒子**里，而不是放在舞台上：
     // 舞台含黑边（letterbox），放在舞台上弹幕会飘到黑边里，而且 `set_viewport` 会拿到
     // 整个舞台尺寸 → 排版按错的高度算。放进去以后 `inset_0` 正好等于视频矩形。
-    let danmaku: Option<AnyElement> = match session {
-        Some(layer) => Some(nsh_erika::danmaku_layer(player.clone(), layer).into_element()),
-        None if host_overlay => Some(nsh_erika::danmaku_overlay(player.clone()).into_element()),
-        // engine 模式：不加任何层，弹幕由 presenter 合成进帧里。
-        None => None,
-    };
+    let danmaku: Option<AnyElement> = host_overlay
+        .then(|| nsh_erika::danmaku_overlay(player.clone()).into_element());
     let stage: AnyElement = view()
         .flex_1()
         .items_center()

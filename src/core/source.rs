@@ -98,36 +98,15 @@ pub(crate) fn fit_size(aspect: Option<f32>, width: f32, height: f32) -> (f32, f3
     }
 }
 
-/// 引擎出帧的**像素上限**（1920×1080 = 2.07 Mpx）。
-///
-/// 这是整条链路上**性价比最高的一刀**，因为它直接决定每帧要搬多少像素：
-///
-/// - 引擎渲染（GPU）→ 导出（线性 dma-buf，GPU 平铺/搬运）→ 宿主导入 → 合成器 blit；
-/// - 4K（8.3 Mpx）是 1080p 的 **4 倍**，这条链上每一段都 ×4。
-///
-/// 实测（2026-12-11）：把上限放开到 4K 后，**任何**"多一层全屏"的方案都会贴边
-/// （Linux 上独立弹幕层先倒，因为它比合成多一次全屏 alpha 混合 + 每帧文字光栅化）；
-/// 1080p 下两条路都稳。所以默认保持这个上限，需要 4K 输出时再单独评估
-/// （见 `dev_doc/danmaku-layer.md` §10）。
-///
-/// 注意 Android 不走这里：那边直接画进窗口大小的 `ANativeWindow`，
-/// "上限"天然就是窗口尺寸。
-const EXPORT_PIXEL_CAP: u64 = 1920 * 1080;
-
 /// 引擎出帧尺寸（物理像素，取整）。
+///
+/// 就是画布内接视频比例后的尺寸，**不再按像素数封顶** —— 4K 窗口就按 4K 出帧。
 pub(crate) fn export_size(aspect: Option<f32>, width: u32, height: u32) -> (u32, u32) {
     let (width, height) = fit_size(aspect, width as f32, height as f32);
-    let (mut w, mut h) = (width.round().max(1.0), height.round().max(1.0));
-
-    // 超过上限就**按比例**整体缩到线上（保住宽高比，至少 1px）
-    let pixels = w as u64 * h as u64;
-    let cap = EXPORT_PIXEL_CAP;
-    if pixels > cap {
-        let k = (cap as f32 / pixels as f32).sqrt();
-        w = (w * k).floor().max(1.0);
-        h = (h * k).floor().max(1.0);
-    }
-    (w as u32, h as u32)
+    (
+        width.round().max(1.0) as u32,
+        height.round().max(1.0) as u32,
+    )
 }
 
 /// 帧邮箱：1 格、最后写入者胜。

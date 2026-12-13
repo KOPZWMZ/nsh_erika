@@ -63,10 +63,6 @@ impl ErikaEngine {
                     );
                 }
             }
-            // 这三条只属于旧独立层（它自己有 worker）；presenter 合成路径用不到。
-            DanmakuCmd::SetViewport { .. } => {}
-
-            DanmakuCmd::RenderPlan { .. } => {}
             DanmakuCmd::GlobalOffset(offset_micros) => {
                 self.presenter.set_danmaku_global_offset(offset_micros)
             }

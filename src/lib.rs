@@ -158,7 +158,7 @@ compile_error!(
 );
 mod component;
 mod core;
-mod danmaku_core;
+mod danmaku_overlay;
 #[cfg(target_os = "linux")]
 pub(crate) use linux as backend;
 #[cfg(target_os = "android")]
@@ -310,17 +310,12 @@ pub use core::player::ErikaPlayer;
 /// ⚠️ 它**不可克隆**：整个进程里，一个引擎只可能有一个所有者。
 #[cfg(feature = "escape-hatch")]
 pub use core::session::ErikaSession;
-#[cfg(target_os = "linux")]
-pub use danmaku_core::danmaku_gpu_layer;
-/// 独立弹幕层（两套可选）：
+/// 独立弹幕层：布局由引擎算，像素由宿主画。
 ///
-/// - [`danmaku_overlay`]：**推荐**。布局和字形掩码来自 erika，宿主用 NSH Canvas 自己画，
-///   只有一份弹幕状态（`player.danmaku()`），进来自己会 `set_composited(false)`；
-/// - [`danmaku_layer`] + [`ErikaDanmakuSession`]：旧的独立层，自带布局 worker（不依赖 presenter）
-///   （`set_enabled(false)` 关掉 presenter 那套，弹幕完全由这一层管）。
-///
-/// 两条路**不要同时用**。
-pub use danmaku_core::{ErikaDanmakuSession, danmaku_layer, danmaku_overlay};
+/// 盖在 `erika_video` 上（`absolute + inset_0`，不挡交互），进来先
+/// `set_danmaku_composited(false)`、卸载时还原。弹幕的轨道/开关/样式仍然走
+/// `player.danmaku()` —— 引擎里只有一份状态，这一层只负责画。
+pub use danmaku_overlay::danmaku_overlay;
 
 /// 原生控件名。
 ///
