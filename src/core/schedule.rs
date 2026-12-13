@@ -20,9 +20,10 @@ const EARLY: Duration = Duration::from_millis(10); // 可以接受的提前量
 ///
 /// 出帧判据需要一个大致的格子：没有画面时它只影响"多久泵一次音频"，
 /// 50ms（20Hz）足够，也不需要和任何设置挂钩。
-pub const SLOWEST: Duration = Duration::from_millis(50);
+pub const AUDIO: Duration = Duration::from_millis(50);
 
 pub(super) struct Schedule {
+    pub(super) audio: Tick,
     pub(super) progress: Tick, // 100ms
 }
 
@@ -35,6 +36,7 @@ impl Schedule {
         /// 进度通道的可用性不再取决于"erika 会不会发某个事件、多久发一条"。
         const PROGRESS_EVERY: Duration = Duration::from_millis(100);
         Self {
+            audio: Tick::new(AUDIO),
             progress: Tick::new(PROGRESS_EVERY),
         }
     }
@@ -44,13 +46,19 @@ impl Schedule {
     /// 只有一条 deadline（进度），所以这里就是"到下一次进度采样还有多久"，上限 100ms。
     /// **画面不靠它醒**：每一格由显示端敲一次门（`ErikaCmd::DisplayTick`）。
     pub(super) fn next_wait(&self) -> Duration {
+        let now = Instant::now();
         self.progress
             .next
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(100))
+            .saturating_duration_since(now)
+            .min(self.audio.next.saturating_duration_since(now))
             .max(Duration::from_millis(1))
     }
-
+    pub(super) fn audio_due(&self) -> bool {
+        self.audio.due_at(Instant::now() + EARLY)
+    }
+    pub(super) fn audio_reset(&mut self) {
+        self.audio.reset();
+    }
     pub(super) fn progress_due(&self) -> bool {
         self.progress.due_at(Instant::now() + EARLY)
     }
@@ -94,7 +102,12 @@ impl Tick {
             next: Instant::now(),
         }
     }
-
+    pub(super) fn reset(&mut self) {
+        self.reset_at(Instant::now());
+    }
+    fn reset_at(&mut self, now: Instant) {
+        self.next = now + self.every
+    }
     /// 记一拍：在**计划时间上**推一个周期。
     pub(super) fn mark(&mut self) {
         self.mark_at(Instant::now());
@@ -105,10 +118,11 @@ impl Tick {
     }
 
     fn mark_at(&mut self, now: Instant) {
-        let mut next = self.next + self.every;
+        let next = self.next + self.every;
         if next <= now {
             // 落后太多：只补一次，然后重新对齐。
-            next = now + self.every;
+            self.reset_at(now);
+            return;
         }
         self.next = next;
     }

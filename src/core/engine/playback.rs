@@ -13,7 +13,7 @@ use erika::presenter::PresenterRuntime;
 use super::ErikaEngine;
 use crate::core::cmd::PlaybackCmd;
 use crate::core::engine::video_info_of;
-use crate::core::schedule::SLOWEST;
+use crate::core::schedule::AUDIO;
 
 impl ErikaEngine {
     /// 生命周期 / 传输命令的总入口。
@@ -66,7 +66,7 @@ impl ErikaEngine {
                 let info = video_info_of(&self.presenter);
                 self.frames.set_video_size(info.size);
                 self.source_interval = info.interval.or(
-                    if info.has_video { None } else { Some(SLOWEST) }, // 纯音频：别按 60Hz 空跑
+                    if info.has_video { None } else { Some(AUDIO) }, // 纯音频：别按 60Hz 空跑
                 );
             }
             Err(e) => {

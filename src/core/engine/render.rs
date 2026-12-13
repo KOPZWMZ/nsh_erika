@@ -96,11 +96,8 @@ impl ErikaEngine {
         if !self.can_show() {
             // 没人能接这一帧（藏起来 / 控件没了 / Android 窗口摘了）：
             // 帧节拍同时也是**音频泵**，所以这里不能直接 return，要泵一次音频再退。
-            let time = self.presenter.media_time().as_secs_f64();
-            if let Err(e) = self.presenter.render_tick(time) {
-                log::warn!("erika.video: 后台 render_tick 失败: {e}"); // 或做成边沿日志
-            }
-
+            self.audio_tick();
+            self.schedule.audio_reset();
             return None;
         }
         self.render_now()
@@ -187,6 +184,12 @@ impl ErikaEngine {
                     None
                 }
             }
+        }
+    }
+    pub(super) fn audio_tick(&mut self) {
+        let time = self.presenter.media_time().as_secs_f64();
+        if let Err(e) = self.presenter.render_tick(time) {
+            log::warn!("erika.video: 后台 render_tick 失败: {e}"); // 或做成边沿日志
         }
     }
     /// Android：把窗口挂到 presenter 上。

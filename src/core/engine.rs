@@ -404,13 +404,21 @@ impl ThreadActor for ErikaEngine {
                 if let Some(reason) = self.pump_frame() {
                     self.fail(&ctx, reason);
                 }
+                self.schedule.audio_reset();
             }
-            // 2) 进度（可合并）
+            // 2) 音频
+            if self.schedule.audio_due() {
+                if playing {
+                    self.audio_tick();
+                }
+                self.schedule.audio_reset();
+            }
+            // 3) 进度
             if self.schedule.progress_due() {
-                self.schedule.progress_advance();
                 if playing {
                     self.publish_progress(&ctx);
                 }
+                self.schedule.progress_advance();
             }
             self.forward_player_events(&ctx)
         }
