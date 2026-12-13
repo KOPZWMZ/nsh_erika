@@ -99,7 +99,10 @@ impl Snap {
     fn line(&self) -> String {
         format!(
             "线程 {:3} · fd {:3} (dri {}) · RSS {:6.1} MiB",
-            self.threads, self.fds, self.fd_dri, self.rss_kb as f64 / 1024.0
+            self.threads,
+            self.fds,
+            self.fd_dri,
+            self.rss_kb as f64 / 1024.0
         )
     }
 }
@@ -114,8 +117,8 @@ fn env_usize(key: &str, default: usize) -> usize {
 fn main() {
     let rounds = env_usize("N", 6);
     let hold = env_usize("HOLD_MS", 1200);
-    let video =
-        std::env::var("TEST_VIDEO").unwrap_or_else(|_| "examples/player/cache/tiny.mkv".to_string());
+    let video = std::env::var("TEST_VIDEO")
+        .unwrap_or_else(|_| "examples/player/cache/tiny.mkv".to_string());
 
     println!("片源 {video}");
     println!("轮次 {rounds}，每轮播放 {}ms", hold);
@@ -164,4 +167,3 @@ fn main() {
     println!("\n结束     {}", end.line());
     println!("相对基线 累积 {}", end.grew(&base));
 }
-

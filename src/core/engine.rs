@@ -21,8 +21,8 @@ use crate::core::listener::ErikaEvent;
 use crate::core::player::{
     DanmakuDensity, DanmakuFilter, DanmakuPaint, DanmakuPlacement, DanmakuText, SubtitleSnapshot,
 };
-use crate::core::schedule::{AUDIO_MARGIN, FrameRate, Schedule, frame_interval};
-use crate::core::source::{Canvas, FrameSlot};
+use crate::core::schedule::Schedule;
+use crate::core::source::{Canvas, DanmakuSlot, FrameSlot};
 use crate::danmaku::DanmakuSnapshot;
 use crate::state::{ErikaProgress, ErikaStatus};
 
@@ -43,6 +43,14 @@ pub(crate) struct ErikaEngine {
 
     /// 帧邮箱（和句柄共享）：导出成功后写进去，渲染层每帧来拉
     frames: Arc<FrameSlot>,
+    /// 弹幕邮箱（和句柄共享）：**独立弹幕层**开启时，每个显示帧写一次布局。
+    /// 合成模式（默认）下没人读它，所以那时候一次都不写 —— 不白分配。
+    danmaku: Arc<DanmakuSlot>,
+    /// 宿主自己画弹幕（`danmaku().set_composited(false)` 之后为 `true`）。
+    pub(super) danmaku_overlay: bool,
+    /// 宿主正在烘位图（要渲染计划）。
+    /// 上一次交给宿主的窗口快照（指针比较用）。
+    pub(super) danmaku_last_prepared: Option<crate::core::source::DanmakuWindow>,
     ///  画布尺寸 / DPI
     canvas: Canvas,
     /// 最近一次错误：**只有 [`fail`](Self::fail) 写**
@@ -59,10 +67,7 @@ pub(crate) struct ErikaEngine {
     /// 也就不需要额外的"已报告"标记。原因只进日志和 `error`，不留在字段里。
     video_unavailable: bool,
 
-    /// 输出帧率目标。`SettingsCmd::FrameRate` 改它，`frame_interval` 读它。
-    frame_rate: FrameRate,
     schedule: Schedule,
-    painted_at_publish: u64,
     /// Windows：presenter 上当前挂着的出图面尺寸 `(宽, 高, DPI 缩放)`。
     ///
     /// Windows 没有"导出一帧"的接口，必须**先 attach 一个 `FlutterTexture` surface**，
@@ -81,22 +86,40 @@ pub(crate) struct ErikaEngine {
 
     /// 源出帧速率的统计窗口：`(窗口起点, 窗口起点时的解码帧数)`。
     source_interval: Option<Duration>,
+
+    /// Android：上一拍已经交付过的**内容帧序号**（`媒体时间 / 帧间隔` 的整数商）。
+    ///
+    /// 为什么记"序号"而不是"下一次的时刻"：时刻是个**可以带相位的量**。
+    /// 试过两种带相位的写法，都会被 seek 掷一次骰子——
+    ///
+    /// - `next = now + every`（墙钟）：seek 之后相位随机，落在"帧还没就绪"那一侧时
+    ///   erika 判 `Wait` → 出重复帧，而且**相位会一直保持**（再 seek 一次才有概率恢复）；
+    /// - `next = media_at_first_render + every`（媒体时间累加）：一样，只是把骰子从墙钟
+    ///   挪到媒体时间上。跳转落在节拍中间 → 后面每一拍都差那半格。
+    ///
+    /// 记序号则**没有相位的存身之处**：序号完全由 `媒体时间 / 帧间隔` 决定，
+    /// 每一格只可能"交过"或"没交过"，seek 到哪里都不会把节拍推歪。
+    pub(super) content_index: Option<u128>,
 }
 impl ErikaEngine {
-    pub(crate) fn new(frames: Arc<FrameSlot>, canvas: Canvas) -> Self {
+    pub(crate) fn new(frames: Arc<FrameSlot>, danmaku: Arc<DanmakuSlot>, canvas: Canvas) -> Self {
         let presenter = new_presenter().unwrap_or_else(|e| panic!("{e}"));
         let player_events = presenter.player().subscribe();
+
+        let schedule = Schedule::new();
         Self {
             presenter,
             frames,
+            danmaku,
+            danmaku_overlay: false,
+            danmaku_last_prepared: None,
             canvas,
             error: None,
             player_events,
             video_unavailable: false,
             source_interval: None,
-            frame_rate: FrameRate::Auto,
-            schedule: Schedule::new(),
-            painted_at_publish: 0,
+            content_index: None,
+            schedule,
             #[cfg(any(target_os = "windows", target_os = "android"))]
             surface_metrics: None,
             #[cfg(target_os = "android")]
@@ -128,6 +151,7 @@ impl ErikaEngine {
                     self.fail(ctx, message);
                 }
             }
+            ErikaCmd::DisplayTick => return true,
         }
         self.publish(ctx);
 
@@ -181,7 +205,6 @@ impl ErikaEngine {
             ),
             volume: self.presenter.volume() as f32,
             muted: self.presenter.muted(),
-            frame_rate: self.frame_rate,
             danmaku: {
                 let config = self.presenter.danmaku_config().cloned().unwrap_or_default();
                 // 样式分组:读侧与写侧共用同一批类型(`player/danmaku.rs` 的分组表)。
@@ -233,6 +256,7 @@ impl ErikaEngine {
         // 少了这一句,进度条会一直停在旧位置。
         self.publish_progress(ctx);
     }
+
     /// 现在该不该渲这一帧。
     ///
     /// 两件事都要成立：
@@ -259,13 +283,44 @@ impl ErikaEngine {
         }
         true
     }
-    fn frame_period(&self) -> Duration {
-        if self.can_show() {
-            frame_interval(self.frame_rate, self.source_interval)
-        } else {
-            AUDIO_MARGIN
+
+    /// 该渲一帧了没有 —— 按**内容自己的帧序号**判（只有 Android 的 vsync 模式用它）。
+    ///
+    /// 做法：把媒体时间切成 `frame_period()` 一格一格的"内容帧区间"，
+    /// `index = media / every`；**每个 index 只交一帧**，而且要等媒体时间越过
+    /// `index × every + 余量` 才交（保证那一帧已被解码器交出来，避免 erika `Wait` 出重复帧）。
+    ///
+    /// 好处（对比"记住下一次的时刻"）：
+    /// - **没有相位**：seek 跳到哪里、preroll 多长、音频时钟怎么校正，都不会把节拍推歪半格；
+    /// - **不需要重锚**：往回跳/往前跳/暂停恢复全是"序号变了"，天然重新开始；
+    /// - 容器若把首帧 pts 放在 1 个帧长之后，代价只是**一个恒定的延迟**（每帧仍只交一次），
+    ///   不会变成抖动。
+    ///
+    /// 代价：这是一种"按平均帧率切格子"的判据，**VFR（可变帧率）片源**会有轻微偏差
+    /// （偶尔多等一格）。真遇到 VFR 再叠"用 `decoded_video_frames` 增量自校正"。
+    fn content_due(&mut self) -> bool {
+        if cfg!(target_os = "linux") {
+            return true;
         }
+        let every = self
+            .source_interval
+            .unwrap_or_else(|| Duration::from_nanos(33_333_333));
+        let media = self.presenter.media_time();
+        let slot = every.as_nanos().max(1);
+        let index = media.as_nanos() / slot;
+        if self.content_index == Some(index) {
+            return false; // 这一格已经交过了
+        }
+        // 越过"这一格的 pts + 余量"才交：余量把"解码器晚几毫秒"吸收掉，
+        // 保证 erika 拿到的是 `Present` 而不是"拿保留帧重复提交"。
+        let due_at = Duration::from_nanos((index * slot) as u64);
+        if media < due_at {
+            return false;
+        }
+        self.content_index = Some(index);
+        true
     }
+
     /// 排空 erika 的事件流，把**白名单里的离散事实**翻译成 [`ErikaEvent`] 转发出去。
     ///
     /// 纯转发：这里不判断"该不该通知"，也不更新状态 —— 上游说什么就转什么，
@@ -299,7 +354,6 @@ impl ErikaEngine {
                     }
                     if self.source_interval.is_none() {
                         self.source_interval = info.interval;
-                        self.schedule.set_frame(self.frame_period());
                     }
                 } // 不带 Vec
                 Ok(PlayerEvent::TrackSelectionChanged(selection)) => {
@@ -332,31 +386,39 @@ impl ThreadActor for ErikaEngine {
     fn run(mut self, mut ctx: ActorContext<Self>) {
         loop {
             let next_wait = self.schedule.next_wait();
-            // 睡到"下一个 deadline"或者"来命令"为止。命令只负责处理，不直接决定出帧 ——
-            // 出帧由下面的 `frame_due` 判断（宿主每 16ms 敲门，渲不渲由节流说了算）。
-            match ctx.recv_cmd_timeout(next_wait) {
-                Ok(cmd) => self.on_cmd(cmd, &ctx),
+            // 睡到"下一个 deadline"或者"来命令"为止；醒来把命令处理掉，并**顺手排空已经积压的**。
+            let render = match ctx.recv_cmd_timeout(next_wait) {
+                Ok(cmd) => self.on_cmd(cmd, &mut ctx),
                 Err(CmdWait::Timeout) => false,
                 Err(CmdWait::Closed) => break, // stop() 或所有句柄都没了
                 _ => break,                    // CmdWait 是 non_exhaustive，留个兜底
             };
             let playing = self.presenter.is_playing() && self.presenter.player().has_open_media();
-            // let interval = self.frame_period();
-            // if interval != self.schedule.frame.every() {
-            //     self.schedule.frame.set_every(interval);
-            // }
-            // 1) 出帧（软 deadline，且必须有人要）
-            if self.schedule.frame_due() {
+
+            // 0) 独立弹幕层：**每个显示帧**发布一次布局（`render` 就是"这一轮是 DisplayTick"）
+            if render {
+                self.publish_danmaku_state();
+            }
+            // 1) 出帧
+            if render && self.content_due() {
                 if let Some(reason) = self.pump_frame() {
                     self.fail(&ctx, reason);
                 }
+                self.schedule.audio_reset();
             }
-            // 2) 进度（可合并）
+            // 2) 音频
+            if self.schedule.audio_due() {
+                if playing {
+                    self.audio_tick();
+                }
+                self.schedule.audio_reset();
+            }
+            // 3) 进度
             if self.schedule.progress_due() {
-                self.schedule.progress_advance();
                 if playing {
                     self.publish_progress(&ctx);
                 }
+                self.schedule.progress_advance();
             }
             self.forward_player_events(&ctx)
         }

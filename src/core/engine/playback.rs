@@ -13,7 +13,7 @@ use erika::presenter::PresenterRuntime;
 use super::ErikaEngine;
 use crate::core::cmd::PlaybackCmd;
 use crate::core::engine::video_info_of;
-use crate::core::schedule::SLOWEST;
+use crate::core::schedule::AUDIO;
 
 impl ErikaEngine {
     /// 生命周期 / 传输命令的总入口。
@@ -25,7 +25,8 @@ impl ErikaEngine {
             PlaybackCmd::Pause => self.play_or_pause(ctx, false),
             PlaybackCmd::Seek(pos) => self.seek(pos, ctx),
         }
-        self.refresh_frame(ctx);
+        // 命令改变了内容起点 —— 立刻重画一帧是**必须**的（否则 seek 之后要等下一拍才见到新画面）。
+        self.content_index = None;
     }
 
     fn open(&mut self, req: MediaRequest, ctx: &ActorContext<Self>) {
@@ -65,9 +66,8 @@ impl ErikaEngine {
                 let info = video_info_of(&self.presenter);
                 self.frames.set_video_size(info.size);
                 self.source_interval = info.interval.or(
-                    if info.has_video { None } else { Some(SLOWEST) }, // 纯音频：别按 60Hz 空跑
+                    if info.has_video { None } else { Some(AUDIO) }, // 纯音频：别按 60Hz 空跑
                 );
-                self.schedule.set_frame(self.frame_period());
             }
             Err(e) => {
                 // 锁外阻塞
@@ -119,6 +119,12 @@ impl ErikaEngine {
         if !self.presenter.player().has_open_media() {
             return;
         }
+        // 在日志里留一条**显式标记**：看节拍/供给曲线时必须能把"seek 造成的
+        // 一两秒恢复期"和"稳态卡顿"分开，否则两边混在一起永远说不清。
+        log::info!(
+            "erika.video: seek → {:.3}s（下方 1~2 秒的抖动属于 preroll，不是稳态问题）",
+            position.as_secs_f64()
+        );
         self.control(ctx, "seek", move |p| p.seek(position));
     }
     /// 停播。状态由 erika 自己维护:停完是 `PlayerState::Stopped`,而**媒体仍然开着**

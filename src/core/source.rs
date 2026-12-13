@@ -99,19 +99,14 @@ pub(crate) fn fit_size(aspect: Option<f32>, width: f32, height: f32) -> (f32, f3
 }
 
 /// 引擎出帧尺寸（物理像素，取整）。
+///
+/// 就是画布内接视频比例后的尺寸，**不再按像素数封顶** —— 4K 窗口就按 4K 出帧。
 pub(crate) fn export_size(aspect: Option<f32>, width: u32, height: u32) -> (u32, u32) {
     let (width, height) = fit_size(aspect, width as f32, height as f32);
-    let (mut w, mut h) = (width.round().max(1.0), height.round().max(1.0));
-
-    // 超过上限就**按比例**整体缩到线上（保住宽高比，至少 1px）
-    let pixels = w as u64 * h as u64;
-    let cap = 1920 * 1080;
-    if pixels > cap {
-        let k = (cap as f32 / pixels as f32).sqrt();
-        w = (w * k).floor().max(1.0);
-        h = (h * k).floor().max(1.0);
-    }
-    (w as u32, h as u32)
+    (
+        width.round().max(1.0) as u32,
+        height.round().max(1.0) as u32,
+    )
 }
 
 /// 帧邮箱：1 格、最后写入者胜。
@@ -150,14 +145,13 @@ pub(crate) struct FrameSlot {
 ///
 /// 两个数都是**镜像上游的累计值**，但口径不同 —— 这是最容易看错的地方：
 ///
-/// | 字段 | 上游数的是什么 | 24fps 源 + `FrameRate::Fps60` |
+/// | 字段 | 上游数的是什么 | 正常态（按内容出帧） |
 /// |---|---|---|
-/// | `rendered` | 每一拍**真的画了一张图**（重复渲同一帧也算） | ≈ 60/s |
-/// | `decoded` | **真的解出了几帧新内容** | ≈ 24/s |
+/// | `rendered` | 每一拍**真的画了一张图**（重复渲同一帧也算） | ≈ 内容帧率（25fps → 25/s） |
+/// | `decoded` | **真的解出了几帧新内容** | ≈ 内容帧率 |
 ///
-/// 也就是说 `rendered` ≈ 节拍数（`Fps60` 就是 60），`decoded` 才是"视频真正的帧率"。
-/// 两个速率的比值 = 同一帧被重复呈现了几遍（60/24 = 2.5 遍），
-/// 而 `decoded - rendered` 反过来才是"解出来了没画出去"（背压 / 跟不上）。
+/// 正常态两者应该**相等**（每个内容帧恰好画一次）。`rendered > decoded` 说明有重复渲染
+/// （不该再有）；`decoded > rendered` 才是"解出来了没画出去"（背压 / 跟不上）。
 ///
 /// 三平台都有值，包括 Android —— 那边 erika 直画窗口、我们拿不到帧载荷，但上游照样会数。
 ///
@@ -217,9 +211,6 @@ impl FrameSlot {
             decoded: AtomicU64::new(0),
             rendered: AtomicU64::new(0),
         }
-    }
-    pub(crate) fn painted(&self) -> u64 {
-        self.painted.load(Relaxed)
     }
     /// 宿主：我取走了这个代号。
     /// 宿主：真的把新帧换上屏幕了（Linux 换纹理 / Windows 重建位图那一刻）。
@@ -325,6 +316,55 @@ impl FrameSlot {
 
     fn lock(&self) -> MutexGuard<'_, Option<Arc<FrameImage>>> {
         self.texture.lock().unwrap_or_else(|p| p.into_inner()) // 毒化了继续用
+    }
+}
+
+/// 弹幕邮箱：装的是 presenter 的**规划窗口快照**（和可选的逐字形计划）。
+///
+/// 为什么不是"每帧一发布的结果"：宿主每帧要的是"**这一刻**的布局"，而发布是跨线程的
+/// （引擎线程算完 → UI 线程读），那一跳有排队延迟 —— 宿主偶尔会连续两次读到同一个
+/// `media_time`，重录出来的绘制和上一帧一模一样，**没有变化就没有新帧**，上屏掉一格。
+///
+/// 所以发布的是**窗口本身**（`erika` 的 `DfmPreparedLayout` + 它的代号，窗口变了才换）：
+/// 宿主拿它 + **自己读到的** `media_time` 查布局 —— 和旧独立层
+/// "`player.position()` + `frame_layout(position)`"同构。
+/// presenter 交出来的窗口 + 代号（`erika` 那边就是一个二元组）。
+pub(crate) type DanmakuWindow = (Arc<erika::danmaku::DfmPreparedLayout>, u64);
+
+pub(crate) struct DanmakuSlot {
+    /// 普通 `RwLock`：写只发生在换窗口时（约一秒一次），读是每显示帧一次。
+    /// 两个方向都极短，锁竞争可以忽略；比原子指针少一个依赖。
+    prepared: std::sync::RwLock<Option<Arc<DanmakuWindow>>>,
+}
+
+impl DanmakuSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            prepared: std::sync::RwLock::new(None),
+        }
+    }
+
+    /// 引擎侧：换窗口（`None` = 清空，换了弹幕源 / 退回合成模式）。
+    pub(crate) fn publish_prepared(&self, prepared: Option<Arc<DanmakuWindow>>) {
+        *self
+            .prepared
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = prepared;
+    }
+
+    pub(crate) fn prepared(&self) -> Option<Arc<DanmakuWindow>> {
+        self.prepared
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 清空（退回合成模式 / 换源）。
+    pub(crate) fn clear(&self) {
+        *self
+            .prepared
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 }
 
@@ -495,6 +535,25 @@ impl ViewSource {
             }));
     }
 
+    /// 叫引擎醒一次 —— **每显示帧一次**（Android: Choreographer / Linux: GTK frame clock /
+    /// Windows: draw 回调或兜底节拍）。
+    ///
+    /// 它不是"要一帧"：引擎醒了之后按 `content_due()`（媒体时间 ÷ 内容格子）自己判该不该渲。
+    ///
+    /// **宿主每显示帧必须敲一次**，否则引擎根本不出帧（tick 转得再快也是全黑）。
+    /// 生产路径是 `linux::frames::FrameBinder` 的 tick 回调；`escape-hatch` 下的探针
+    /// （`examples/single_widget_probe.rs`）也用它，所以这里对 `escape-hatch` 可见。
+    #[cfg(feature = "escape-hatch")]
+    pub fn display_tick(&self) {
+        self.wake();
+    }
+    #[cfg(not(feature = "escape-hatch"))]
+    pub(crate) fn display_tick(&self) {
+        self.wake();
+    }
+    fn wake(&self) {
+        let _ = self.engine.send_cmd(ErikaCmd::DisplayTick);
+    }
     /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）。
     #[cfg(target_os = "android")]
     pub(crate) fn detach_surface(&self) {
@@ -505,6 +564,9 @@ impl ViewSource {
     }
 
     /// 现在有没有画面可画（**零成本、非阻塞**）。
+    ///
+    /// 只在 `escape-hatch` 的 `video` 模块里导出；默认构建没有调用者。
+    #[allow(dead_code)]
     pub fn has_frame(&self) -> bool {
         self.frames.has_frame()
     }

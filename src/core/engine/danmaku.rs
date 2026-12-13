@@ -8,6 +8,7 @@
 
 use actor_lite::ActorContext;
 use erika::danmaku::{DanmakuTimeline, DanmakuTrackSource};
+use std::sync::Arc;
 
 use super::ErikaEngine;
 use crate::core::cmd::DanmakuCmd;
@@ -20,6 +21,14 @@ impl ErikaEngine {
     pub(super) fn on_danmaku(&mut self, cmd: DanmakuCmd, ctx: &ActorContext<Self>) {
         match cmd {
             DanmakuCmd::Enabled(on) => self.presenter.set_danmaku_enabled(on),
+            DanmakuCmd::Composited(composited) => {
+                // 上游只关"合成进帧里"，排版 / 规划 / 图集照旧跟随播放 —— 这正是宿主要的那一半。
+                self.presenter.set_danmaku_composited(composited);
+                self.danmaku_overlay = !composited;
+                // 立刻对齐一次：切到独立层时别让第一帧空着，切回合成时把邮箱清掉。
+                self.danmaku_last_prepared = None;
+                self.publish_danmaku_state();
+            }
             DanmakuCmd::AddTrack { uri, name } => self.add_danmaku_track(uri, name, ctx),
             DanmakuCmd::UpdateConfig(f) => {
                 // 读改写：UI 不用持有整份 config，也就不会把别的字段冲掉
@@ -54,7 +63,6 @@ impl ErikaEngine {
                     );
                 }
             }
-            DanmakuCmd::SetViewport { .. } => {}
             DanmakuCmd::GlobalOffset(offset_micros) => {
                 self.presenter.set_danmaku_global_offset(offset_micros)
             }
@@ -67,6 +75,35 @@ impl ErikaEngine {
     /// 而 `read_uri_to_end` 对文件和 http 是同一套接口 —— 两条路必须行为一致。
     ///
     /// 解析在引擎线程上做,所以大文件(十万条 B 站 XML,几百毫秒)不会卡 UI。
+    /// 独立弹幕层：把 erika 算好的这一帧布局发布给宿主（每个显示帧一次）。
+    ///
+    /// **布局是 `media_time` 的纯函数**（窗口内二分 + 算 x），所以这里不碰解码、不要求新的
+    /// 视频帧：视频仍按 `content_due()` 出帧（24fps），弹幕按显示帧走（60Hz）。
+    /// 合成模式下没人读这格邮箱，直接返回 —— 不发就是零成本。
+    /// 把 presenter 的窗口快照（以及正在烘图时的逐字形计划）交给宿主。
+    ///
+    /// **不发布"每帧的结果"**：窗口变了才换（`Arc` 指针比较），宿主自己用读到的
+    /// `media_time` 查布局 —— 见 [`DanmakuSlot`](crate::core::source::DanmakuSlot)。
+    pub(super) fn publish_danmaku_state(&mut self) {
+        if !self.danmaku_overlay {
+            self.danmaku.clear();
+            self.danmaku_last_prepared = None;
+            return;
+        }
+
+        // 窗口：换了才发布（约一秒一次），宿主每帧只做一次克隆。
+        let window = self.presenter.danmaku_prepared();
+        let changed = match (&window, &self.danmaku_last_prepared) {
+            (Some((next, _)), Some((last, _))) => !Arc::ptr_eq(next, last),
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            self.danmaku_last_prepared = window.clone();
+            self.danmaku.publish_prepared(window.map(Arc::new));
+        }
+    }
+
     fn add_danmaku_track(&mut self, uri: String, name: String, ctx: &ActorContext<Self>) {
         let parsed = erika::source::read_uri_to_end(&uri)
             .map_err(|error| format!("读取弹幕源失败: {error}"))

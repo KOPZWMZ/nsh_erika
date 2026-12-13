@@ -15,7 +15,7 @@
 #   - 进程 CPU%（100% = 占满一个核）
 #   - 最费 CPU 的 5 个线程
 #   - AMD GPU 的 busy%（有 /sys/class/drm/card*/device/gpu_busy_percent 才打）
-#   - 出帧日志里的 tick 记录（NSH_ERIKA_TRACE=1 时每 2 秒一条）
+#   - 进程日志路径（出帧统计改用 gfxinfo / SurfaceFlinger，见 dev_doc/danmaku-layer.md）
 #
 # 前提：先 `cargo build`（或用 nsh run 跑过一次，二进制在 target 里）。
 set -uo pipefail
@@ -49,7 +49,7 @@ else
         exit 1
     fi
 
-    RUST_LOG=${RUST_LOG:-nsh_erika=info} NSH_ERIKA_TRACE=${NSH_ERIKA_TRACE:-1} \
+    RUST_LOG=${RUST_LOG:-nsh_erika=info} \
         "$BIN" >"$LOG" 2>&1 &
     PID=$!
     trap 'kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null' EXIT
@@ -111,8 +111,8 @@ fi
 
 if [[ $LOG != /dev/null && -r $LOG ]]; then
     echo
-    echo "出帧日志（最后 4 条 tick / 第一帧）:"
-    grep -E "第一帧|tick " "$LOG" | tail -4 || echo "  (没有：可能没在播，或 NSH_ERIKA_TRACE=1 没生效)"
+    echo "出帧日志（最后 4 条 warn/error）:"
+    grep -E "WARN|ERROR" "$LOG" | tail -4 || echo "  (没有告警)"
     echo
     echo "完整日志: $LOG"
 fi

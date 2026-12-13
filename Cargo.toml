@@ -26,7 +26,7 @@ libc = "0.2.191"
 # Linux 另需两样东西（见文件末尾的 `[patch.crates-io]` 和 `scripts/prepare-linux-deps.sh`）：
 #   - 打补丁的 `wgpu-hal`：Vulkan 直接导入要用 `Texture::set_external_initial_usage`；
 #   - 补丁版 libass：`erika/build.rs` 断言它存在（系统 libass 缺"有序内存字体回退"）。
-erika = { git = "https://github.com/AimesSoft/liberika", branch = "main", features = [
+erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.9", features = [
     "wgpu",
 ] }
 
@@ -36,7 +36,10 @@ erika = { git = "https://github.com/AimesSoft/liberika", branch = "main", featur
 escape-hatch = []
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.9", default-features = false }
+nsh-platform-linux = { version = "0.9", default-features = false, features = ["shader"] }
+# Linux 的 wgpu 弹幕呈现实验：gpu_view + GpuRenderer；Android 后端还没实现。
+nsh-gpu = "0.9"
+bytemuck = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "0.9", default-features = false }
@@ -59,10 +62,6 @@ required-features = ["escape-hatch"]
 
 [[example]]
 name = "leak_probe"
-required-features = ["escape-hatch"]
-
-[[example]]
-name = "single_widget_probe"
 required-features = ["escape-hatch"]
 
 # 集成测试都要逃生舱：`tests/common` 用 `ErikaSession`（守卫）建引擎。
@@ -102,4 +101,4 @@ members = ["examples/nsh_erika_demo"]
 # "path override … has altered the original list of dependencies" 警告，而且配置不入 git，
 # 别人 clone 下来编不过。`[patch]` 在解析阶段换源，lock 里记的是真实来源。
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/AimesSoft/liberika", branch = "main" }
+wgpu-hal = { path = "../liberika/third_party/wgpu-hal" }

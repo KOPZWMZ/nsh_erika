@@ -6,8 +6,8 @@
 //! | 页面 | 建引擎的是 | 有控制条吗 | 验证什么 |
 //! |---|---|---|---|
 //! | ① 生命周期 | `ErikaPlayer::new()`（页面建） | ❌ 只有「返回」 | **进出页面 = 建/销引擎**（首页有线程数读数） |
-//! | ② 外部句柄 | 同上 | ✅ 句柄方法 | 全能力控制：播放/seek/音量/静音/**帧率**/停止 + 进度与事件订阅 + **渲染/解码帧率读数** |
-//! | ③ 内部自建 | `erika_video().src(uri)`（组件建） | ✅ 只走 props | 纯声明式：`playing` / `volume` / `muted` / `rate` / `frame_rate` 控制 + `on_progress` / `on_ended` 读回 + `command` 做 seek |
+//! | ② 外部句柄 | 同上 | ✅ 句柄方法 | 全能力控制：播放/seek/音量/静音/停止 + 进度与事件订阅 + **渲染/解码帧率读数** |
+//! | ③ 内部自建 | `erika_video().src(uri)`（组件建） | ✅ 只走 props | 纯声明式：`playing` / `volume` / `muted` / `rate` 控制 + `on_progress` / `on_ended` 读回 + `command` 做 seek |
 //!
 //! 三个页面都是**独立组件**，所以「进入 = 建实例」「返回 = 实例销毁」。引擎的生死：
 //!
@@ -22,32 +22,34 @@
 //! TEST_DANMAKU=off TEST_VIDEO=/path/to/video.mkv nsh run   # 不挂弹幕
 //! ```
 //!
-//! 输出帧率：②③ 的控制条上都有个按钮，点一下循环 `Auto → 30 → 60`；
-//! 初始档位也可以用环境变量给（② 走句柄 `set_frame_rate`，③ 走 prop）：
+//! 出帧速率**没有设置**：引擎按"片源的内容帧间隔"出帧（媒体时间 ÷ 格子 的整数商），
+//! 宿主只负责每显示帧敲一次门。② 的控制条上有 `上屏/解码/白渲` 三个读数观察这个过程。
+//!
+//! 弹幕有三条路，一个开关选（**当前默认 engine**，为了量性能）：
 //!
 //! ```sh
-//! NSH_ERIKA_FRAME_RATE=auto nsh run    # 跟容器声明的帧率（24fps 的片子就 24）
-//! NSH_ERIKA_FRAME_RATE=60   nsh run    # 固定 60（不设时的默认）
+//! TEST_VIDEO=... TEST_DANMAKU=... nsh run                                  # 默认：Android=overlay，其它=engine
+//! NSH_ERIKA_DANMAKU_MODE=engine TEST_VIDEO=... TEST_DANMAKU=... nsh run    # 引擎合成
+//! NSH_ERIKA_DANMAKU_MODE=overlay TEST_VIDEO=... TEST_DANMAKU=... nsh run   # 宿主自绘
+//! TEST_VIDEO=... TEST_DANMAKU=off nsh run                                  # 不挂弹幕
 //! ```
 //!
-//! 弹幕两条路，默认第一条（引擎合成），用环境变量切到第二条做对照：
+//! **默认按平台分**：Android 用 `overlay`，其它平台用 `engine`。
 //!
-//! ```sh
-//! # ① 引擎合成：presenter 把弹幕画进视频帧，M1 目标路径
-//! TEST_VIDEO=... TEST_DANMAKU=... cargo run --release
+//! - **overlay（`danmaku_overlay`）**：presenter 只算布局/窗口，宿主用 NSH Canvas 按显示帧画
+//!   —— 视频按内容帧率出帧，弹幕保持 60Hz；
+//! - **engine**：presenter 把弹幕合成进帧里（弹幕随内容帧率推进，24/25fps 片源上会一顿一顿）。
 //!
-//! # ② 兄弟 Canvas：独立布局 worker + NSH Canvas，旧路径
-//! NSH_ERIKA_DANMAKU_MODE=canvas TEST_VIDEO=... TEST_DANMAKU=... cargo run --release
-//! ```
+//! 性能探针：这次构建**无条件**每 2 秒写一行 `[phase]` 到 app 的 cache 目录
+//! （`nsh-erika-phase-<pid>.txt`），同时 `log::info!` 一份。
 
 use std::time::Duration;
 
-use nsh_base::{button, nav_page, nav_stack, theme};
+use nsh_base::{button, theme};
 use nsh_core::element::desktop::window as app_window;
-use nsh_core::element::stack;
 use nsh_core::prelude::*;
 use nsh_erika::simple::{CommandRequest, VideoCommand};
-use nsh_erika::{FrameRate, PlatformComponents, PlayerState, events::ErikaEvent};
+use nsh_erika::{PlatformComponents, PlayerState, events::ErikaEvent};
 
 /// The app's UI set (`nsh.json` `"rust"`): what a TSX entry may import from
 /// `nsh_erika_demo/native`.
@@ -112,7 +114,7 @@ impl Pages {
 #[component]
 pub fn App() -> impl IntoElement {
     let pages = Pages {
-        page: signal(Page::Home),
+        page: signal(Page::External), // TEMP: 本地 FPS 测试用，测完改回 Home
         visits: signal(0),
         base: stored(None),
     };
@@ -288,46 +290,12 @@ pub fn LifecyclePage() -> impl IntoElement {
     )
 }
 
-/// 对照实验：只在视频上叠一个 60fps 的纯 Canvas 动画（无文字、无弹幕）。
-///
-/// ```sh
-/// NSH_ERIKA_OVERLAY_PROBE=1 TEST_DANMAKU=off TEST_VIDEO=... cargo run --release
-/// ```
-fn overlay_probe() -> impl IntoElement {
-    let tick = signal(0_u64);
-    let size = signal(Size::<Points>::default());
-
-    spawn(async move {
-        // 固定 60Hz：和弹幕层同一条呈现路径，只是内容退化成矩形。
-        let interval = Duration::from_nanos(16_666_667);
-        let mut last: Option<std::time::Instant> = None;
-        loop {
-            next_frame().await;
-            let now = std::time::Instant::now();
-            if last.is_some_and(|last| now.duration_since(last) < interval) {
-                continue;
-            }
-            last = Some(now);
-            tick.update(|n| *n += 1);
-        }
-    });
-
-    canvas(move || {
-        let n = tick.get();
-        let Size { width, height } = size.get();
-        let w = width.0.max(1.0);
-        let h = height.0.max(1.0);
-        let x = (n as f32 * 8.0) % w;
-        let y = h * 0.2;
-        Painter::new()
-            .fill_color(nsh_core::color::hsla(0.0, 0.8, 0.5, 0.65))
-            .fill_rect(px(x), px(y), px(120.0), px(48.0))
-    })
-    .absolute()
-    .inset_0()
-    .pointer_events(PointerEvents::None)
-    .on_layout(move |bounds: &Bounds<Points>| size.set(bounds.size))
-}
+/// 没设 `NSH_ERIKA_DANMAKU_MODE` 时的默认模式：Android 宿主自绘，其余引擎合成。
+const DEFAULT_DANMAKU_MODE: &str = if cfg!(target_os = "android") {
+    "overlay"
+} else {
+    "engine"
+};
 
 /// ② 外部句柄 + 控制条：句柄在页面里建，控制条直接调它的方法。
 #[component]
@@ -335,43 +303,37 @@ pub fn ExternalPage() -> impl IntoElement {
     let pages = use_context::<Pages>().expect("App 应该 provide 了 Pages");
     let src = test_video();
     let danmaku_uri = test_danmaku();
-    let overlay_probe_enabled = std::env::var("NSH_ERIKA_OVERLAY_PROBE")
-        .is_ok_and(|value| !value.is_empty() && value != "0");
-    // 临时诊断：把视频舞台包进 koplay 那套 nav_stack/nav_page（Screen + backdrop），
-    // 用来复现"同样的片源/窗口，demo 60 顺、koplay 60 跳"的宿主层差异。
-    //   NSH_ERIKA_NAV_PROBE=1      → nav_stack + 1 页
-    //   NSH_ERIKA_NAV_PROBE=multi  → nav_stack + 3 个空页 + 播放页（模拟 koplay 的多页面栈）
-    let nav_probe = std::env::var("NSH_ERIKA_NAV_PROBE").ok();
-    let nav_probe_enabled = nav_probe
-        .as_deref()
-        .is_some_and(|value| !value.is_empty() && value != "0");
-    let nav_probe_multi = nav_probe
-        .as_deref()
-        .is_some_and(|value| value.eq_ignore_ascii_case("multi"));
-    if nav_probe_enabled {
-        eprintln!(
-            "[demo] nav probe = {}（Screen/backdrop）",
-            if nav_probe_multi {
-                "nav_stack + 3 pages"
-            } else {
-                "nav_stack + 1 page"
-            }
-        );
-    }
-    // 弹幕两条路，对照用：
-    // - 默认（engine）：presenter 把弹幕合成进视频帧 —— M1 的目标路径；
-    // - `NSH_ERIKA_DANMAKU_MODE=canvas`：独立布局 worker + 兄弟 NSH Canvas —— 旧路径。
-    let canvas_danmaku = std::env::var("NSH_ERIKA_DANMAKU_MODE").is_ok_and(|value| {
-        value.eq_ignore_ascii_case("canvas") || value.eq_ignore_ascii_case("layer")
-    });
-    eprintln!(
-        "[demo] 弹幕模式 = {}",
-        if canvas_danmaku {
-            "canvas（兄弟层）"
-        } else {
-            "engine（presenter 合成）"
-        }
-    );
+    // 弹幕两条路：`overlay` 宿主自绘（默认 Android）；`engine` presenter 合成。
+    //
+    // Android 上没法设环境变量（app 由 zygote 拉起），所以除了环境变量，还读两个地方：
+    // app cache（桌面/可写时）和外部私有目录：
+    //   adb shell 'echo overlay > /sdcard/Android/data/<pkg>/files/nsh-erika-mode'
+    // 改完重启 app 生效。
+    let danmaku_mode = std::env::var("NSH_ERIKA_DANMAKU_MODE")
+        .ok()
+        .or_else(|| {
+            let base = nsh_core::cache_dir()?;
+            std::fs::read_to_string(base.join("nsh-erika-mode"))
+                .ok()
+                .map(|mode| mode.trim().to_owned())
+        })
+        .or_else(|| {
+            ["/storage/emulated/0", "/sdcard"].iter().find_map(|root| {
+                let text = std::fs::read_to_string(format!(
+                    "{root}/Android/data/com.example.nsh_erika_demo/files/nsh-erika-mode"
+                ))
+                .ok()?;
+                let text = text.trim().to_owned();
+                (!text.is_empty()).then_some(text)
+            })
+        })
+        // 没有显式指定时的默认：**Android 走宿主自绘，其它平台走引擎合成**。
+        //
+        // Android（电视盒子）上视频通常是 24/25/30fps：合成进帧会让弹幕按内容帧率推进，
+        // 明显一顿一顿；宿主自绘则保持 60Hz。Linux 上引擎合成很便宜，保持原路对照。
+        .unwrap_or_else(|| DEFAULT_DANMAKU_MODE.to_owned());
+    eprintln!("[demo] 弹幕模式 = {danmaku_mode}");
+    let host_overlay = danmaku_mode.eq_ignore_ascii_case("overlay");
     let root = view().flex_col().flex_1().bg(move || theme().background);
     let back = {
         let pages = pages;
@@ -395,10 +357,7 @@ pub fn ExternalPage() -> impl IntoElement {
                 .child(bar().child(tap(|| "← 返回".to_string(), back)));
         }
     };
-    // 输出帧率：Auto → 30 → 60 → Auto 循环。初始值可以被 `NSH_ERIKA_FRAME_RATE` 覆盖（方便 A/B）。
-    let frame_rate = signal(test_frame_rate());
-    player.set_frame_rate(frame_rate.get());
-    eprintln!("[demo] 输出帧率 = {}", frame_rate.get());
+
     eprintln!("[demo] ExternalPage 挂载：{}", Snapshot::now().line());
     cleanup(move || eprintln!("[demo] ExternalPage 卸载：引擎应该开始销毁"));
 
@@ -463,32 +422,12 @@ pub fn ExternalPage() -> impl IntoElement {
         }
     });
 
-    // 给 canvas 模式建独立布局 worker；engine 模式不建，直接用 presenter 的轨。
-    // 对照实验只画 Canvas 矩形，不需要弹幕 worker。
-    let canvas_layer = if overlay_probe_enabled || !canvas_danmaku {
-        None
-    } else {
-        match nsh_erika::ErikaDanmakuSession::create() {
-            Ok(layer) => Some(layer),
-            Err(error) => {
-                eprintln!("[demo] 独立弹幕层起不来，退回 presenter 合成: {error}");
-                None
-            }
-        }
-    };
-
     // 打开 + 起播（命令进队列，立刻返回）
     player.open(nsh_erika::MediaRequest::new(src.clone()));
     player.play();
-    if !overlay_probe_enabled && danmaku_uri != "off" && !danmaku_uri.is_empty() {
-        if let Some(layer) = &canvas_layer {
-            // 独立层接管弹幕：关掉 presenter 的合成，否则会画两遍。
-            player.danmaku().set_enabled(false);
-            layer.add_track(danmaku_uri, "弹幕");
-        } else {
-            // 默认路径（或独立层没起来）：presenter 合成。
-            player.danmaku().add_track(danmaku_uri, "弹幕");
-        }
+    if danmaku_uri != "off" && !danmaku_uri.is_empty() {
+        // 只有一个真相源：presenter。overlay 模式下 `danmaku_overlay` 自己关掉合成。
+        player.danmaku().add_track(danmaku_uri, "弹幕");
     }
 
     // 控制条：句柄 clone 只是引用计数 +1，动作直接调
@@ -547,24 +486,6 @@ pub fn ExternalPage() -> impl IntoElement {
             muted.set(next);
         }
     };
-    // 输出帧率：Auto → 30 → 60 → Auto。和 ③ 一样的循环，只是这边走**句柄方法**
-    // （`set_frame_rate` 进命令队列、引擎下一次重算周期时生效）。
-    // 信号当"当前档位"的基准，避免读引擎状态时的滞后 —— 和音量那组同一个套路。
-    let cycle_frame_rate = {
-        let player = player.clone();
-        let frame_rate = frame_rate;
-        move || {
-            let next = match frame_rate.get() {
-                FrameRate::Auto => FrameRate::Fps30,
-                FrameRate::Fps30 => FrameRate::Fps60,
-                FrameRate::Fps60 => FrameRate::Auto,
-            };
-            player.set_frame_rate(next);
-            frame_rate.set(next);
-            eprintln!("[demo] 输出帧率 → {next}");
-        }
-    };
-
     // 帧率读数：**每秒**采一次 `frame_counters()`，看两个数。
     //
     // - `上屏`：宿主**真的把新帧换到屏幕上**的次数（`presented`，由控件的 tick / draw 上报）
@@ -573,10 +494,10 @@ pub fn ExternalPage() -> impl IntoElement {
     // - `白渲`：引擎渲了但没上屏的帧数（`rendered - presented`）—— 帧被帧槽合并、
     //   或者宿主没接住。**持续 > 0 就是浪费**（伺服在推后相位，或合成预算不够）。
     //
-    // 三个数一起看：
-    //   `上屏 60 / 解码 24 / 白渲 0`  → 理想：60Hz 呈现、一帧没浪费
-    //   `上屏 24 / 解码 24 / 白渲 0`  → `Auto`，1:1，最省
-    //   `白渲` 持续涨                 → 引擎发得比宿主接得快（看探针的 stalls / export）
+    // 三个数一起看（引擎按内容出帧，所以理想就是 1:1）：
+    //   `上屏 25 / 解码 25 / 白渲 0`  → 理想：每个内容帧恰好上屏一次
+    //   `上屏 <解码`                  → 宿主没接住（tick 频率低于内容帧率 / 合成预算不够）
+    //   `白渲` 持续涨                 → 引擎发得比宿主接得快（帧槽合并，算浪费）
     //
     // 计数器是**单调递增**的，没有"每秒清零"这种接口 —— 基线放在本地（`Cell`），
     // 所以这个读数只影响自己，不会干扰引擎。
@@ -601,8 +522,17 @@ pub fn ExternalPage() -> impl IntoElement {
                 fps_line.set(format!(
                     "上屏 {presented:.1}/s · 解码 {decoded:.1}/s · 白渲 {wasted:.1}/s"
                 ));
+                // 同一份读数也进日志（`NSH_ERIKA_FPS_LOG=1`），脚本可解析。
+                if std::env::var_os("NSH_ERIKA_FPS_LOG").is_some() {
+                    eprintln!("[demo] {}", fps_line.get());
+                }
             }
-            last.set(Some((counters.presented, counters.decoded, counters.rendered, now)));
+            last.set(Some((
+                counters.presented,
+                counters.decoded,
+                counters.rendered,
+                now,
+            )));
         }
     }));
 
@@ -612,61 +542,39 @@ pub fn ExternalPage() -> impl IntoElement {
     // 页面自己 open + play + 挂弹幕：所以**不传 `src`**（组件不该再开一遍 —— 换片那条
     // 路径会清掉弹幕轨），也不写 `playing`（不干预）。画面只负责显示。
     let video = nsh_erika::erika_video_for(player.clone()).flex_1();
-    let stage: AnyElement = if overlay_probe_enabled {
-        stack()
-            .flex_1()
-            .child(video)
-            .child(overlay_probe())
-            .into_element()
-    } else if let Some(layer) = canvas_layer {
-        stack()
-            .flex_1()
-            .child(video)
-            .child(nsh_erika::danmaku_layer(player.clone(), layer))
-            .into_element()
-    } else {
-        view()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .on_layout(move |bounds: &Bounds<Points>| stage_size.set(bounds.size))
-            .child(
-                view()
-                    .w(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).0)))
-                    .h(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).1)))
-                    .child(video),
-            )
-            .into_element()
-    };
-    // 复现 koplay：视频在 Screen 里（nav_stack/nav_page），而不是直接挂 window content。
-    let stage = if nav_probe_enabled {
-        let stack = nav_stack().flex_1();
-        let stack = if nav_probe_multi {
-            stack
-                .child(
-                    nav_page()
-                        .key("probe-home")
-                        .child(view().flex_1().bg(move || theme().background)),
-                )
-                .child(
-                    nav_page()
-                        .key("probe-browse")
-                        .child(view().flex_1().bg(move || theme().background)),
-                )
-                .child(
-                    nav_page()
-                        .key("probe-detail")
-                        .child(view().flex_1().bg(move || theme().background)),
-                )
-        } else {
-            stack
-        };
-        stack
-            .child(nav_page().key("probe-play").child(stage))
-            .into_element()
-    } else {
-        stage.into_element()
-    };
+    // ⚠️ 视频**必须自己带尺寸**（按视频宽高比算出的内接矩形）。
+    //
+    // `stack()` 不做 flex 布局：把 `erika_video()` 直接放进去会得到 0×0，而 Android 上
+    // **0 面积的 SurfaceView 根本不会创建 Surface** —— 表现就是控件建好了、3 秒后
+    // watchdog 报"3 秒内没收到 Surface"，画面永远黑。
+    // 所以叠层时先把视频包进一个铺满舞台的绝对定位容器，再按宽高比给内层定尺寸。
+    // ⚠️ 叠层用**普通 `view()`**，不能用 `stack()`：
+    // `stack()` 是 **原生导航栈**（`nsh_core::element::host::stack`），它的子元素是"页面"，
+    // 只渲染栈顶那一个。把 `erika_video()` 和弹幕层一起塞进 `stack()`，等于让视频
+    // 变成"非栈顶页面"→ 控件不挂载 → **Android 上永远不会创建 Surface** →
+    // 引擎拿不到画布、不解码（读数"解码 0"），3 秒后 watchdog 报"3 秒内没收到 Surface"。
+    //
+    // 正确的叠法：`view()` 里视频走正常流，弹幕层自己 `absolute().inset_0()` 盖在上面。
+    //
+    // ⚠️ 叠层要放进**按视频宽高比算好尺寸的那个盒子**里，而不是放在舞台上：
+    // 舞台含黑边（letterbox），放在舞台上弹幕会飘到黑边里，而且 `set_viewport` 会拿到
+    // 整个舞台尺寸 → 排版按错的高度算。放进去以后 `inset_0` 正好等于视频矩形。
+    let danmaku: Option<AnyElement> = host_overlay
+        .then(|| nsh_erika::danmaku_overlay(player.clone()).into_element());
+    let stage: AnyElement = view()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .on_layout(move |bounds: &Bounds<Points>| stage_size.set(bounds.size))
+        .child(
+            view()
+                .relative()
+                .w(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).0)))
+                .h(move || Length::from(Points(fit_video(aspect.get(), stage_size.get()).1)))
+                .child(video)
+                .child(danmaku),
+        )
+        .into_element();
 
     root.child(stage).child(
         bar()
@@ -688,10 +596,6 @@ pub fn ExternalPage() -> impl IntoElement {
                     .to_string()
                 },
                 mute,
-            ))
-            .child(tap(
-                move || format!("帧率 {}", frame_rate.get()),
-                cycle_frame_rate,
             ))
             .child(tap(|| "停止".to_string(), stop))
             .child(tap(|| "← 返回（销毁引擎）".to_string(), back))
@@ -734,8 +638,6 @@ pub fn InternalPage() -> impl IntoElement {
     let volume = signal(1.0_f32);
     // 倍速在 0.5 / 1 / 1.5 / 2 之间循环
     let rate = signal(1.0_f64);
-    // 输出帧率：Auto → 30 → 60 循环；props 路线演示。
-    let frame_rate = signal(FrameRate::Auto);
 
     let toggle_playing = {
         let playing = playing;
@@ -766,19 +668,6 @@ pub fn InternalPage() -> impl IntoElement {
             })
         }
     };
-    let cycle_frame_rate = {
-        let frame_rate = frame_rate;
-        move || {
-            frame_rate.update(|rate| {
-                *rate = match *rate {
-                    FrameRate::Auto => FrameRate::Fps30,
-                    FrameRate::Fps30 => FrameRate::Fps60,
-                    FrameRate::Fps60 => FrameRate::Auto,
-                }
-            })
-        }
-    };
-
     let src = src.clone();
     view()
         .flex_col()
@@ -791,7 +680,6 @@ pub fn InternalPage() -> impl IntoElement {
                 .muted(move || muted.get())
                 .volume(move || volume.get())
                 .rate(move || rate.get())
-                .frame_rate(move || frame_rate.get())
                 .on_progress(move |progress: &nsh_erika::simple::VideoProgress| {
                     position.set(Duration::from_millis(progress.position_ms));
                     duration.set(progress.duration_ms.map(Duration::from_millis));
@@ -841,10 +729,6 @@ pub fn InternalPage() -> impl IntoElement {
                     toggle_muted,
                 ))
                 .child(tap(move || format!("倍速 {:.1}x", rate.get()), cycle_rate))
-                .child(tap(
-                    move || format!("帧率 {}", frame_rate.get()),
-                    cycle_frame_rate,
-                ))
                 .child(tap(|| "← 返回（销毁引擎）".to_string(), back))
                 .child(
                     text(move || {
@@ -892,20 +776,6 @@ fn fit_video(aspect: Option<f32>, size: Size<Points>) -> (f32, f32) {
 fn test_danmaku() -> String {
     std::env::var("TEST_DANMAKU")
         .unwrap_or_else(|_| "http://192.168.110.22:8765/danmaku.json".to_string())
-}
-
-/// 输出帧率：`NSH_ERIKA_FRAME_RATE=auto|30|60`，**不设时是 Auto**（跟源那条路要靠它显式打开）。
-fn test_frame_rate() -> nsh_erika::FrameRate {
-    let Ok(value) = std::env::var("NSH_ERIKA_FRAME_RATE") else {
-        return nsh_erika::FrameRate::default();
-    };
-    match value.parse() {
-        Ok(rate) => rate,
-        Err(error) => {
-            eprintln!("[demo] {error}");
-            nsh_erika::FrameRate::default()
-        }
-    }
 }
 
 /// 一次进程级快照：**全部**线程名的直方图 + RSS。
@@ -1226,13 +1096,31 @@ fn bar() -> nsh_core::element::View {
 }
 
 /// 控制条上的一个按钮（示例用的最小样式：不做 `ui` 层，只取主题里的两三个 token）。
+///
+/// **电视上必须一眼看出"选中了哪个"**，所以：
+///
+/// - 常驻 2px 边框**占位**，颜色和底色相同（平时看不见）—— 焦点环出现时布局不跳动；
+/// - `focus` / `hover` 都把边框换成 `theme().ring` 并提亮底色，遥控器（指针式）和
+///   键盘/焦点两条路都能看到同一个高亮；
+/// - 不用 `outline` 之类的"往外画"的环：外层 `overflow: hidden` 会把它裁掉。
 fn tap(label: impl Fn() -> String + 'static, on_press: impl Fn() + 'static) -> impl IntoElement {
     button()
         .px(px(12.0))
         .py(px(6.0))
         .rounded(move || theme().radius)
+        .border_2()
+        .border_color(move || theme().secondary)
         .bg(move || theme().secondary)
-        .hover(|style| style.bg(move || theme().accent))
+        .hover(|style| {
+            style
+                .bg(move || theme().accent)
+                .border_color(move || theme().ring)
+        })
+        .focus(|style| {
+            style
+                .bg(move || theme().accent)
+                .border_color(move || theme().ring)
+        })
         .active(|style| style.bg(move || theme().accent))
         .on_press(on_press)
         .child(text(label).text_color(move || theme().secondary_foreground))

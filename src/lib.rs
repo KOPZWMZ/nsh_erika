@@ -146,7 +146,6 @@
 //!
 //! - `core/source.rs`：`as_dmabuf()` / `as_shared_texture()` 各自只在对应平台编译；
 //! - `core/engine/render.rs`：Windows 那一支必须先挂出图面才出帧（`ensure_win_surface`）；
-//! - `core/trace.rs`：`TickProbe` 两平台共用（tick 来源不同，统计口径一样）。
 
 #![warn(missing_docs)]
 
@@ -159,7 +158,7 @@ compile_error!(
 );
 mod component;
 mod core;
-mod danmaku_core;
+mod danmaku_overlay;
 #[cfg(target_os = "linux")]
 pub(crate) use linux as backend;
 #[cfg(target_os = "android")]
@@ -296,11 +295,7 @@ pub use ::erika::PlayerState;
 /// **`erika_video_for(player)` = 句柄模式**（你给它一台引擎）。
 pub use component::{ErikaVideo, ErikaVideoElement, ErikaVideoProps, erika_video, erika_video_for};
 pub use core::player::ErikaPlayer;
-/// 输出帧率目标：`Auto`（跟视频源）/ `Fps30` / `Fps60`。
-///
-/// 句柄用 [`ErikaPlayer::set_frame_rate`]；props 路线用 `ErikaVideoProps::frame_rate`。
-/// 合成模式下弹幕帧率 = 输出帧率，要 60 弹幕请选 `Fps60`。
-pub use core::schedule::FrameRate;
+
 /// 会话守卫：**引擎的唯一所有者**，`Drop` 即关机。**只在 `escape-hatch` 下导出。**
 ///
 /// 正常用法**拿不到它** —— 有组件时，守卫由 [`ErikaPlayer::new`] 装进句柄的票据、
@@ -315,11 +310,12 @@ pub use core::schedule::FrameRate;
 /// ⚠️ 它**不可克隆**：整个进程里，一个引擎只可能有一个所有者。
 #[cfg(feature = "escape-hatch")]
 pub use core::session::ErikaSession;
-/// 独立弹幕层：复用 erika 的布局引擎、用 NSH Canvas 画的一层。
+/// 独立弹幕层：布局由引擎算，像素由宿主画。
 ///
-/// 和 `ErikaVideo` 自带的弹幕合成是两条路，**不要同时用**：独立模式请
-/// `player.danmaku().set_enabled(false)`，再把这个层盖在画面上。
-pub use danmaku_core::{ErikaDanmakuSession, danmaku_layer};
+/// 盖在 `erika_video` 上（`absolute + inset_0`，不挡交互），进来先
+/// `set_danmaku_composited(false)`、卸载时还原。弹幕的轨道/开关/样式仍然走
+/// `player.danmaku()` —— 引擎里只有一份状态，这一层只负责画。
+pub use danmaku_overlay::danmaku_overlay;
 
 /// 原生控件名。
 ///

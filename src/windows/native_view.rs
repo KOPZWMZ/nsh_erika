@@ -58,7 +58,7 @@ use std::{
     sync::Arc,
 };
 
-use std::time::Instant;
+use std::time::Duration;
 
 use crate::core::source::export_size;
 use crate::core::source::{CanvasSize, FrameImage, ViewSource};
@@ -83,9 +83,55 @@ pub struct ErikaView {
     open_failed: Cell<bool>,
     /// "第一帧"日志只打一次。
     first_frame: Cell<bool>,
-    /// `NSH_ERIKA_TRACE=1`：每秒一行 tick/paint/frames 统计（和 Linux 共用 `TickProbe`）。
-    // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
-    probe: RefCell<Option<crate::core::trace::TickProbe>>,
+    /// **软件 vsync**：Windows 没有 frame clock，靠这个线程每 16ms 敲一次门。
+    ///
+    /// 换绑 / 卸载时 drop 掉它（线程最多 16ms 后自己退出）。
+    ticker: Option<Ticker>,
+}
+
+/// 软件 vsync：一个每 16ms 调一次 `ViewSource::display_tick()` 的线程。
+///
+/// 它**只负责敲门**，出不出帧由引擎的 `content_due()`（媒体时间 ÷ 内容格子）决定，
+/// 所以多余的门是免费的：一次 channel send + 一次整数比较。
+///
+/// 为什么需要它：Windows 上唯一的"帧时机"来自 NSH 的 `draw()`，而 `draw()` 又是
+/// 我们渲完帧之后通过 `wake_host` → `redraw()` 换来的 —— 没有外部节拍的话，
+/// "不渲 → 没人叫醒 → 不 draw → 没 tick" 会互相等死。
+struct Ticker {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        // 不 join：UI 线程上不阻塞，线程最多 16ms 后自己看到标志退出。
+    }
+}
+
+impl Ticker {
+    /// 16ms ≈ 60Hz。比内容的 40ms 密就够了 —— 视频速率本来就由内容决定。
+    const PERIOD: Duration = Duration::from_millis(16);
+
+    fn start(source: ViewSource) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&stop);
+        let spawned = std::thread::Builder::new()
+            .name("erika-video-tick".to_owned())
+            .spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    if !source.is_alive() {
+                        break;
+                    }
+                    source.display_tick();
+                    std::thread::sleep(Self::PERIOD);
+                }
+            });
+        if let Err(error) = spawned {
+            log::warn!("erika.video(windows): tick 线程起不来: {error}");
+        }
+        Self { stop }
+    }
 }
 
 /// 一张已经能画的帧：打开的纹理 + 包在它上面的 D2D 位图。
@@ -111,15 +157,15 @@ impl ErikaView {
             device_failed: Cell::new(false),
             open_failed: Cell::new(false),
             first_frame: Cell::new(false),
-            // ⚠️ TEMP-PROBE 2026-12-02 卡顿调查：临时诊断，收尾时删除（见 dev_doc/frame-pacing.md）
-            probe: RefCell::new(crate::core::trace::TickProbe::from_env()),
+            ticker: None,
         }
     }
 }
 
 impl Drop for ErikaView {
     fn drop(&mut self) {
-        // 控件卸载：把"叫醒我"的回调摘掉，别让帧槽一直攥着宿主上下文。
+        // 控件卸载：先停软件 vsync，再摘"叫醒我"的回调（别让帧槽一直攥着宿主上下文）。
+        self.ticker.take();
         if let Some(source) = self.source.take() {
             source.clear_host_waker();
         }
@@ -166,7 +212,7 @@ impl NativeComponent for ErikaView {
                 *cache = self.rebuild(dc, image, generation);
                 painted = cache.is_some();
                 if painted {
-                    source.mark_taken();   // 真的换上新帧了 = 上屏一次
+                    source.mark_taken(); // 真的换上新帧了 = 上屏一次
                 }
             }
         }
@@ -195,11 +241,6 @@ impl NativeComponent for ErikaView {
         //
         // 正确分工：**谁产生新帧，谁叫醒宿主** —— 引擎发布时通过 `FrameSlot` 的 waker
         // 调一次 `ComponentContext::redraw()`（见 `source.rs::FrameSlot::wake_host`）。
-        if let Some(probe) = self.probe.borrow_mut().as_mut()
-            && probe.tick(Instant::now(), painted)
-        {
-            probe.print(Instant::now());
-        }
     }
 
     /// 平台层唯一认识的 prop：`source`（要显示的帧源号）。
@@ -225,9 +266,12 @@ impl NativeComponent for ErikaView {
                 }
                 let cx = self.cx.clone();
                 source.set_host_waker(Arc::new(move || cx.redraw()));
+                // 换源 = 旧 ticker 停、新的起（它只持有 `ViewSource` 的句柄）。
+                self.ticker = Some(Ticker::start(source));
                 self.cx.redraw();
             }
             None => {
+                self.ticker = None; // 没有源就别再敲门了
                 if let Some(previous) = self.source.take() {
                     previous.clear_host_waker();
                 }

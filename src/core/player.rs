@@ -59,10 +59,10 @@
 //! 想"片源变了才打开"就把 `open` 挂在片源信号的变化上 ——
 //! **别把 `open` 直接写在每次都会重跑的地方**(等于反复重开)。
 //!
-//! # 出帧:引擎自驱
+//! # 出帧:显示端敲门,内容决定
 //!
-//! 出帧的**节拍**和**触发**都在引擎里(`core/schedule.rs` 的 `Schedule::frame`:按
-//! `FrameRate` 跟源 / 固定 30 / 固定 60)。宿主不参与"要不要渲"这个决定:
+//! 出帧**只有一个判据**：引擎的 `content_due()`（「媒体时间 ÷ 内容帧间隔」的整数商变没变）。
+//! 宿主只负责**每显示帧敲一次门**（`ErikaCmd::DisplayTick`），不参与"要不要渲"这个决定:
 //!
 //! | 平台 | 门禁 | 宿主做的事 |
 //! |---|---|---|
@@ -84,12 +84,11 @@ use crate::core::cmd::{ErikaCmd, PlaybackCmd, SettingsCmd, SubtitleCmd};
 
 use crate::core::engine::ErikaEngine;
 use crate::core::registry::resolve;
-use crate::core::schedule::FrameRate;
 use crate::core::session::{ErikaSession, RESIDENT_SESSION};
 
-use crate::core::source::FrameCounters;
 #[cfg(feature = "escape-hatch")]
 use crate::core::source::ViewSource;
+use crate::core::source::{DanmakuSlot, FrameCounters};
 
 use crate::events::{ErikaEventsListener, ErikaProgressListener, ErikaStatusListener};
 
@@ -129,8 +128,7 @@ const CALL_WITH_TIMEOUT: Duration = Duration::from_millis(200);
 ///   `duration()` / `is_playing()` / `tracks()` —— 要"此刻一个值"就用它们；
 /// - **组查**（就是本结构）：一次拿到一组**同一瞬间**的值，外加"变了"的通知
 ///   （[`subscribe_status`](ErikaPlayer::subscribe_status)）。其中**只有 presenter 侧的
-///   那几项**（`volume` / `muted` / `danmaku` / `subtitle` / `error`）和引擎自己的
-///   `frame_rate` 必须从这里拿。
+///   那几项**（`volume` / `muted` / `danmaku` / `subtitle` / `error`）必须从这里拿。
 ///
 /// 四条限制，写进签名也写不到，只能靠这段话：
 ///
@@ -165,10 +163,6 @@ pub struct ErikaStatus {
     pub volume: f32,
     /// 静音。**不改** `volume`：上游 `set_muted` 只把输出压到 0。
     pub muted: bool,
-    /// 输出帧率目标（`Auto` / `Fps30` / `Fps60`）。
-    ///
-    /// 合成模式下**弹幕帧率 = 输出帧率**：要 60 弹幕就设 `Fps60`，`Auto` 会跟视频源。
-    pub frame_rate: FrameRate,
     /// 弹幕面板的初始化值（应用猜不到"实际生效的是什么"）。
     pub danmaku: DanmakuSnapshot,
     /// 字幕面板的初始化值（同上）。
@@ -217,6 +211,8 @@ pub struct ErikaPlayer {
     pub(crate) id: u64,
     pub(crate) player: Player,
     pub(crate) engine: ActorHandle<ErikaEngine>,
+    /// 独立弹幕层的邮箱（引擎写、UI 读）。合成模式下里面一直是 `None`。
+    pub(crate) danmaku: Arc<DanmakuSlot>,
     /// 所有权票据：**只有 `new()` 产出的句柄带**，组件内部自建的没有。
     /// 组件挂载时 `adopt()` 把它取走 —— 从此关机权归组件。
     pub(crate) session: Option<Arc<Mutex<Option<ErikaSession>>>>,
@@ -276,6 +272,7 @@ impl ErikaPlayer {
             id: session.id,
             player: session.player.clone(),
             engine: session.engine.clone(),
+            danmaku: session.danmaku.clone(),
             session: Some(Arc::new(Mutex::new(Some(session)))),
         })
     }
@@ -292,6 +289,7 @@ impl ErikaPlayer {
             id: session.id,
             player: session.player.clone(),
             engine: session.engine.clone(),
+            danmaku: session.danmaku.clone(),
             session: None, // 无票：组件只显示，不关机
         })
     }
@@ -313,6 +311,26 @@ impl ErikaPlayer {
     /// 每次调用返回一个新的句柄值（内部只做一次 Arc 加一），可以直接被 UI 闭包捕获。
     pub fn danmaku(&self) -> ErikaDanmaku {
         ErikaDanmaku::new(self.id, self.engine.clone())
+    }
+
+    /// 引擎算好的**这一帧弹幕布局**（`danmaku_layout()` 的返回值，独立弹幕层用窗口快照自己查）。
+    ///
+    /// 前提是宿主已经接管绘制：[`ErikaDanmaku::set_composited`]`(false)`。合成模式（默认）
+    /// 下引擎不发布，这里永远是 `None`。
+    ///
+    /// 内容是 `media_time` 那一刻的可见条目（`text` / `x` / `y` / `font_size` / `color` /
+    /// `opacity` / `outline_width` …），坐标在 [`DanmakuFrameLayout::viewport`] 的像素空间
+    /// ——也就是**视频画面矩形**，和引擎合成时用的是同一个视口。
+    pub fn danmaku_layout(&self) -> Option<Arc<erika::danmaku::DanmakuFrameLayout>> {
+        let window = self.danmaku.prepared()?;
+        Some(Arc::new(window.0.frame_layout(self.position(), window.1)))
+    }
+
+    /// 规划窗口 + 代号：宿主每帧用它 + **自己读到的** `media_time` 查布局。
+    pub(crate) fn danmaku_prepared(&self) -> Option<(Arc<erika::danmaku::DfmPreparedLayout>, u64)> {
+        self.danmaku
+            .prepared()
+            .map(|window| (window.0.clone(), window.1))
     }
 
     /// 字幕句柄:样式(外观 / 版面)与延迟的读写。
@@ -472,25 +490,6 @@ impl ErikaPlayer {
         self.player.playback_snapshot().clock.rate()
     }
 
-    /// 设置**输出帧率目标**。
-    ///
-    /// - [`FrameRate::Auto`]：跟视频源（按解码器的实际出帧节奏；24fps 的片子就 24）；
-    /// - [`FrameRate::Fps30`] / [`FrameRate::Fps60`]：固定目标节奏。
-    ///
-    /// 合成模式下**弹幕帧率 = 输出帧率**：要 60 弹幕请选 `Fps60`；`Auto` 会让弹幕
-    /// 跟视频源。要"视频 24 + 弹幕 60"得用独立弹幕层，不是这个设置能表达的。
-    ///
-    /// 这是单向命令：失败/延迟见 [`status`](Self::status) 和
-    /// [`frame_rate`](Self::frame_rate)。固定值只是**目标/上限**：源没有新帧时导出仍可能
-    /// 返回 `None`，宿主刷新率低于目标时也会被 host tick 限制。
-    pub fn set_frame_rate(&self, rate: FrameRate) {
-        self.send_settings(SettingsCmd::FrameRate(rate));
-    }
-
-    /// 当前输出帧率设置（读引擎发布的状态，最多滞后一条命令）。
-    pub fn frame_rate(&self) -> FrameRate {
-        self.engine.get_state().frame_rate
-    }
     /// 获取当前的视频解码帧数，引擎渲染帧数。
     pub fn frame_counters(&self) -> Option<FrameCounters> {
         resolve(self.id).map(|s| s.frame_counters())
