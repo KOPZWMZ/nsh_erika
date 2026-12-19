@@ -319,7 +319,7 @@ impl ErikaPlayer {
     /// 下引擎不发布，这里永远是 `None`。
     ///
     /// 内容是 `media_time` 那一刻的可见条目（`text` / `x` / `y` / `font_size` / `color` /
-    /// `opacity` / `outline_width` …），坐标在 [`DanmakuFrameLayout::viewport`] 的像素空间
+    /// `opacity` / `outline_width` …），坐标在 [`DanmakuFrameLayout::viewport`](crate::erika::danmaku::DanmakuFrameLayout::viewport) 的像素空间
     /// ——也就是**视频画面矩形**，和引擎合成时用的是同一个视口。
     pub fn danmaku_layout(&self) -> Option<Arc<erika::danmaku::DanmakuFrameLayout>> {
         let window = self.danmaku.prepared()?;

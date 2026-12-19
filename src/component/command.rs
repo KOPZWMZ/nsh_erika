@@ -141,16 +141,14 @@ pub(crate) fn dispatch(player: &ErikaPlayer, command: VideoCommand) {
         VideoCommand::Seek(position) => player.seek(position),
         VideoCommand::SelectAudio(track) => {
             if !player.has_media() {
-                log::debug!("erika.video: 还没媒体，忽略 SelectAudio（等 StateChange 到 Ready）");
+                log::info!("erika.video: 还没媒体，忽略 SelectAudio（等 StateChange 到 Ready）"); // TEMP(log)
                 return;
             }
             player.tracks().select_audio(track)
         }
         VideoCommand::SelectSubtitle(track) => {
             if !player.has_media() {
-                log::debug!(
-                    "erika.video: 还没媒体，忽略 SelectSubtitle（等 StateChange 到 Ready）"
-                );
+                log::info!("erika.video: 还没媒体，忽略 SelectSubtitle（等 StateChange 到 Ready）"); // TEMP(log)
                 return;
             }
             player.tracks().select_subtitle(track)

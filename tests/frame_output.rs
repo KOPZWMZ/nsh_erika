@@ -62,11 +62,12 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// 每帧都打一遍会把 `--nocapture` 的输出淹掉（实测两百多行）。
 static MMAP_DENIED: AtomicBool = AtomicBool::new(false);
 
-/// 像控件那样"把画布尺寸告诉引擎"，直到拿到比 `after` 更新的帧。
+/// 像控件那样"把画布尺寸告诉引擎 + 每个显示帧敲一次门"，直到拿到比 `after` 更新的帧。
 ///
-/// 推模型下出帧由**引擎自己的节拍**驱动，测试不需要（也没有办法）去"要帧"：
-/// 这里每轮只是把画布尺寸重写一遍（幂等），然后轮询帧槽的 `generation`。
-/// 所以这个循环只负责"等"，不负责"催"。
+/// 出帧是**宿主驱动**的：拉取模型下引擎不会自己醒，`display_tick()` 就是 GUI 的
+/// frame clock / draw 回调那个位置（见 `ViewSource::display_tick` 的文档：不敲门就
+/// 永远全黑）。这里每轮把画布尺寸重写一遍（幂等）+ 敲门一次，然后轮询帧槽的
+/// `generation` —— 敲了门也不保证这一下就出帧，出不出仍由 `content_due()` 判。
 fn next_frame(
     source: &ViewSource,
     export: (u32, u32),
@@ -76,6 +77,7 @@ fn next_frame(
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         source.set_canvas_size(CanvasSize { export, scale: 1.0 });
+        source.display_tick();
         let (generation, frame) = source.frame_snapshot();
         if generation > after
             && let Some(image) = frame

@@ -49,20 +49,28 @@ die() {
   exit 1
 }
 
-# ── 0. 依赖坐标的唯一事实来源：Cargo.toml 里的 erika tag ─────────────────────
-tag=$(sed -n 's/.*tag = "\(v[0-9][^"]*\)".*/\1/p' "$root/Cargo.toml" | head -1)
-[ -n "$tag" ] || die "Cargo.toml 里没找到 erika 的 tag（应为 tag = \"v0.3.x\"）"
-say "erika tag: $tag"
+# ── 0. 依赖坐标的唯一事实来源：Cargo.toml 里的 erika git 引用 ────────────────
+# erika 可能是 `tag = "v0.3.x"`（发版了）也可能是 `branch = "main"`（跟上游未发版
+# 改动时）。不管哪种，wgpu-hal 的 [patch] 必须和它**同一个 ref**，否则 HAL 与引擎
+# 可能来自不同 commit。
+ref_of() { sed -n 's/.*\(tag\|branch\) = "\([^"]*\)".*/\1=\2/p'; }
 
-# wgpu-hal 的补丁必须和 erika 同一 tag，否则 HAL 与引擎可能来自不同 commit。
-patch_tag=$(awk '/^\[patch\.crates-io\]/ { seen = 1 } seen && /^wgpu-hal/ { print; exit }' \
-  "$root/Cargo.toml" | sed -n 's/.*tag = "\([^"]*\)".*/\1/p')
-if [ -z "$patch_tag" ]; then
-  die "Cargo.toml 的 [patch.crates-io] 里没有 wgpu-hal = { git = …, tag = … }；
+erika_ref=$(grep -m1 '^erika = { git' "$root/Cargo.toml" | ref_of)
+[ -n "$erika_ref" ] ||
+  die "Cargo.toml 的 erika 里没找到 tag = \"v0.3.x\" 或 branch = \"main\""
+erika_kind=${erika_ref%%=*}
+erika_name=${erika_ref#*=}
+say "erika: $erika_kind = $erika_name"
+
+patch_ref=$(awk '/^\[patch\.crates-io\]/ { seen = 1 } seen && /^wgpu-hal/ { print; exit }' \
+  "$root/Cargo.toml" | ref_of)
+if [ -z "$patch_ref" ]; then
+  die "Cargo.toml 的 [patch.crates-io] 里没有 wgpu-hal = { git = …, tag/branch = … }；
        Linux 的 Vulkan 直接导入需要它（见 liberika docs/linux.zh.md）"
 fi
-[ "$patch_tag" = "$tag" ] || die "wgpu-hal 的 tag（$patch_tag）必须和 erika 的 tag（$tag）一致"
-say "wgpu-hal patch: $patch_tag（同一 tag，OK）"
+[ "$patch_ref" = "$erika_ref" ] ||
+  die "wgpu-hal 的 $patch_ref 必须和 erika 的 $erika_ref 一致（同一个 tag / branch）"
+say "wgpu-hal patch: $patch_ref（同一来源，OK）"
 
 # ── 1. 找到 cargo 给 erika 拉的 git checkout ────────────────────────────────
 # 不用 `cargo metadata`：它会把所有平台的依赖都下载/解析一遍（CI 里多一层失败面）。
@@ -72,8 +80,10 @@ cargo_home=${CARGO_HOME:-$HOME/.cargo}
 rev=$(awk '/^name = "erika"$/ { seen = 1 } seen && /^source = "git\+/ { sub(/.*#/, ""); gsub(/"/, ""); print; exit }' \
   "$root/Cargo.lock")
 rev_short=${rev:0:7}
-version=${tag#v}
-say "erika rev: ${rev:-未知}"
+# 兜底匹配用 Cargo.lock 里 erika 的版本号（和 tag 名无关：branch=main 时也能用）。
+version=$(awk '/^name = "erika"$/ { seen = 1; next } seen && /^version = / {
+  gsub(/"/, "", $3); print $3; exit }' "$root/Cargo.lock")
+say "erika rev: ${rev:-未知}（版本 $version）"
 
 find_checkout() {
   local dir best=""
@@ -97,7 +107,7 @@ if [ -z "$checkout" ]; then
   cargo fetch --manifest-path "$root/Cargo.toml" || die "cargo fetch 失败（网络或镜像问题）"
   checkout=$(find_checkout)
 fi
-[ -n "$checkout" ] || die "在 $cargo_home/git/checkouts/liberika-*/ 下找不到 erika $tag 的 checkout"
+[ -n "$checkout" ] || die "在 $cargo_home/git/checkouts/liberika-*/ 下找不到 erika（$erika_ref）的 checkout"
 say "checkout: $checkout"
 
 # ── 2. .cargo/config.toml（不进 git）─────────────────────────────────────
@@ -119,9 +129,9 @@ elif ! grep -qF 'ERIKA_LIBASS_DIR' "$cfg"; then
   exit 1
 fi
 
-# ── 3. 幂等判据：tag + libass 补丁集 hash ────────────────────────────────────
+# ── 3. 幂等判据：erika ref 名 + libass 补丁集 hash ────────────────────────────────
 patch_hash=$(cat "$checkout"/third_party/patches/libass-*/*.patch | sha256sum | cut -d' ' -f1)
-want="$tag $patch_hash"
+want="$erika_name $patch_hash"
 if [ "$force" -eq 0 ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ] &&
   [ -f "$vendor/libass/lib/libass.a" ] && [ -f "$vendor/wgpu-hal/Cargo.toml" ]; then
   say "已是最新（$want），跳过；要重建加 --force"
@@ -140,7 +150,7 @@ mv "$vendor/wgpu-hal.new" "$vendor/wgpu-hal"
 # ── 5. .vendor/libass ────────────────────────────────────────────────────
 # 上游脚本按 <ROOT>/scripts 与 <ROOT>/third_party 的相对布局工作，所以给它一个
 # scratch 根：脚本、补丁、可选缓存都拷进去，产物再搬回 .vendor/。
-scratch="${NSH_ERIKA_DEPS_DIR:-${CARGO_TARGET_DIR:-$root/target}}/erika-deps/libass-$tag"
+scratch="${NSH_ERIKA_DEPS_DIR:-${CARGO_TARGET_DIR:-$root/target}}/erika-deps/libass-$erika_name"
 say "在 $scratch 构建补丁版 libass"
 mkdir -p "$scratch/scripts" "$scratch/third_party/cache" "$scratch/third_party/patches"
 cp "$checkout/scripts/build_linux_libass.sh" "$scratch/scripts/"

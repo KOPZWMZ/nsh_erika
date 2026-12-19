@@ -559,8 +559,8 @@ pub fn ExternalPage() -> impl IntoElement {
     // ⚠️ 叠层要放进**按视频宽高比算好尺寸的那个盒子**里，而不是放在舞台上：
     // 舞台含黑边（letterbox），放在舞台上弹幕会飘到黑边里，而且 `set_viewport` 会拿到
     // 整个舞台尺寸 → 排版按错的高度算。放进去以后 `inset_0` 正好等于视频矩形。
-    let danmaku: Option<AnyElement> = host_overlay
-        .then(|| nsh_erika::danmaku_overlay(player.clone()).into_element());
+    let danmaku: Option<AnyElement> =
+        host_overlay.then(|| nsh_erika::danmaku_overlay(player.clone()).into_element());
     let stage: AnyElement = view()
         .flex_1()
         .items_center()

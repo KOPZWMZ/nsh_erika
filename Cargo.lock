@@ -117,7 +117,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -128,7 +128,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -394,7 +394,7 @@ dependencies = [
  "maybe-owned",
  "rustix",
  "rustix-linux-procfs",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
  "winx",
 ]
 
@@ -757,7 +757,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "erika"
 version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?tag=v0.3.9#ef9916e9b9e8c3cd1df00d83ec0dd5a796d9ec20"
+source = "git+https://github.com/AimesSoft/liberika?branch=main#00151193ce6a6eb3c795cac898dec6c4f41af3ed"
 dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
@@ -807,7 +807,7 @@ dependencies = [
 [[package]]
 name = "erika_ffmpeg_sys"
 version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?tag=v0.3.9#ef9916e9b9e8c3cd1df00d83ec0dd5a796d9ec20"
+source = "git+https://github.com/AimesSoft/liberika?branch=main#00151193ce6a6eb3c795cac898dec6c4f41af3ed"
 dependencies = [
  "bindgen 0.72.1",
  "libc",
@@ -817,7 +817,7 @@ dependencies = [
 [[package]]
 name = "erika_plugin"
 version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?tag=v0.3.9#ef9916e9b9e8c3cd1df00d83ec0dd5a796d9ec20"
+source = "git+https://github.com/AimesSoft/liberika?branch=main#00151193ce6a6eb3c795cac898dec6c4f41af3ed"
 dependencies = [
  "regex",
  "serde",
@@ -831,7 +831,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1150,7 +1150,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2222,9 +2222,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f3ae811d476a63b86f9f72e9faeb79fb5142905aa56fc1a1226dc3cacb9225f"
+checksum = "d5e582977347326a1ef67b09d8311a6fe4473e10c4163370d74d6add97eb5867"
 dependencies = [
  "chrono",
  "html5ever",
@@ -2250,9 +2250,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-core"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d347b52ef47ca3de1bbc95f616f3409116e7bc710b8ad2bd2f6865f7e12d599f"
+checksum = "e2a258a017920ed63a90526a589d1e6623241469dc7a0820b21a0141696b1252"
 dependencies = [
  "cap-std",
  "crc32fast",
@@ -2261,7 +2261,6 @@ dependencies = [
  "imagesize",
  "libc",
  "log",
- "naga",
  "nsh-macros",
  "ordered-float",
  "percent-encoding",
@@ -2282,27 +2281,20 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "519774552341f7d9a400e0d23448dd8af9f888209a1e91c884a80f0550979aa7"
+checksum = "61828048a67014c0ff854e3ec5ea7d4abffba072f3269fab69490428047a93e5"
 dependencies = [
- "block2",
  "crossbeam-channel",
  "env_filter",
  "libc",
  "log",
  "nsh-core",
- "nsh-gpu",
  "objc2",
- "objc2-core-foundation",
  "objc2-io-surface",
- "objc2-metal",
- "pollster",
  "rustc-hash 2.1.3",
  "serde_json",
  "tokio",
- "wgpu",
- "windows",
  "windows-sys 0.61.2",
 ]
 
@@ -2317,29 +2309,18 @@ dependencies = [
  "libc",
  "log",
  "nsh-core",
- "nsh-gpu",
  "nsh-platform-android",
  "nsh-platform-linux",
  "nsh-platform-windows",
  "serde_json",
-]
-
-[[package]]
-name = "nsh-gpu"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce228ca7a94a8741277b349ec2f42667b7e2d7a6c27931d946a51a41e8494a05"
-dependencies = [
- "nsh-core",
- "serde_json",
- "wgpu",
+ "wgpu-hal",
 ]
 
 [[package]]
 name = "nsh-macros"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0c99d951535ff1554c865dc365a898223e0217af97f6b0449cc44a5aff9aaef"
+checksum = "cc4b36a34613dc181cca4d455e55d4fc0d8cf7b6558e8447eabe577e1392c7dc"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -2351,9 +2332,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-android"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e240772e6249019b0b6a900803326262e86dcabfe9c6616b2bfd1d7dbd3af55f"
+checksum = "4844eb040fb900164233868a46f8759fbc2efed2aba20357db82accf27131b47"
 dependencies = [
  "jni",
  "libc",
@@ -2370,9 +2351,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-apple"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6499f0437b58202835b7406a95abc5bb6297de35f6e854b41745ed1a4b3938a"
+checksum = "8f8ced4daca02662b9cdf66aa681cd88ba939dd8d393c25e91b0b4baacd7b0b1"
 dependencies = [
  "block2",
  "cc",
@@ -2388,6 +2369,7 @@ dependencies = [
  "objc2-core-text",
  "objc2-foundation",
  "objc2-image-io",
+ "objc2-quartz-core",
  "objc2-ui-kit",
  "rustc-hash 2.1.3",
  "serde_json",
@@ -2396,9 +2378,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-linux"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bb86716ab993e9cfe562cfe9b3fcf135b80d16f7a0d7db8304ed9dda071d9b6"
+checksum = "fc0685b642b834bca957727c199a140ec4c5a13d0bc18e804f039554ae353ba4"
 dependencies = [
  "crossbeam-channel",
  "gtk4",
@@ -2416,9 +2398,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-macos"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c227159a9ceec5acacb2e15b47e7dd87a8aa16650d73587be4f987dbaa2c8203"
+checksum = "c9b1b33e28ab9c890b037bb5c22523b97db14ae32401e34f2917a610847cb1a5"
 dependencies = [
  "block2",
  "crossbeam-channel",
@@ -2446,9 +2428,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-platform-windows"
-version = "0.9.0"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4854f4c7d23fa6d0633adafcb60abbeeb3c626470ae142f008a3dc2018c999"
+checksum = "aa9c034ca5fdfe3f6316ee28d6ccb55c71decd9761be2630b4ca78aba1452420"
 dependencies = [
  "crossbeam-channel",
  "image",
@@ -2654,7 +2636,6 @@ dependencies = [
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",
- "objc2-io-surface",
 ]
 
 [[package]]
@@ -3038,7 +3019,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3336,7 +3317,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3586,7 +3567,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -4428,6 +4409,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "29.0.3"
+source = "git+https://github.com/AimesSoft/liberika?branch=main#00151193ce6a6eb3c795cac898dec6c4f41af3ed"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -4507,7 +4489,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

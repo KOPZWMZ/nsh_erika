@@ -534,7 +534,7 @@ fn on_view(
             shared.window = None; // Drop → ANativeWindow_release
             shared.size = (0, 0);
         }
-        _ => log::debug!("erika.video(android): 回调 {method}"),
+        _ => log::info!("erika.video(android): 回调 {method}"), // TEMP(log)
     }
 }
 
@@ -551,7 +551,7 @@ fn attach_texture(
     // 0 尺寸的窗口没法配 swapchain（会先建出 1x1 再 resize，白抖一下），
     // 等 `onSurfaceTextureSizeChanged` 再来。
     if size.0 == 0 || size.1 == 0 {
-        log::debug!("erika.video(android): 跳过 0 尺寸的 texture surface，等 sizeChanged");
+        log::info!("erika.video(android): 跳过 0 尺寸的 texture surface，等 sizeChanged"); // TEMP(log)
         return;
     }
     detach(shared);

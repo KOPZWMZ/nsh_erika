@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 # native component 的 `set_prop` / `emit` 用到的 JSON 类型与元素 API。
-nsh-core = "0.9"
+nsh-core = "0.10"
 log = "0.4"
 serde_json = "1"
 actor-lite = "0.1.2"
@@ -19,16 +19,17 @@ libc = "0.2.191"
 # liberika 的播放内核（解码 / 同步 / 字幕 / 弹幕 / 音频）。
 # 默认 feature（libass 字幕、内嵌 fallback 字体、ArtCNN）必须留着；
 # `default-features = false` 会把 wgpu 渲染后端一起关掉，--features wgpu 是 L2 的前提。
-# 跟 `main` 而不是 tag：0.3.3 需要的改动（Android 的 `PlatformSurface::Wgpu` /
-# attach_surface、`PresenterStats` 的解码/渲染帧数、`resize_surface`）还没发版。
-# 上游发包后换回 tag —— `Cargo.lock` 记着真实 commit，所以跟 main 也不会漂。
+# 跟 `main` 而不是 tag v0.3.9：0.3.3 用到的几处改动还没发版 —— Android 的
+# `PlatformSurface::Wgpu` / `attach_surface`、`PresenterStats` 的解码/渲染帧数、
+# `resize_surface`，以及独立弹幕层宿主管线的 `set_danmaku_composited` /
+# `danmaku_prepared`（v0.3.9 的 tag 里还没有，换成 tag 会直接编不过）。
+# 上游发包后换回 tag；`Cargo.lock` 记着真实 commit，所以跟 main 也不会漂。
+# 不要写成 `path = "../liberika/..."`：CI 在别处检出，兄弟目录不存在（0.3.3 踩过）。
 #
 # Linux 另需两样东西（见文件末尾的 `[patch.crates-io]` 和 `scripts/prepare-linux-deps.sh`）：
 #   - 打补丁的 `wgpu-hal`：Vulkan 直接导入要用 `Texture::set_external_initial_usage`；
 #   - 补丁版 libass：`erika/build.rs` 断言它存在（系统 libass 缺"有序内存字体回退"）。
-erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.9", features = [
-    "wgpu",
-] }
+erika = { git = "https://github.com/AimesSoft/liberika", branch = "main", features = ["wgpu"] }
 
 [features]
 # 逃生舱：默认关闭 —— 打开才导出"绕过封装"的那批 API（见 docs/api.md「逃生舱」）。
@@ -36,17 +37,16 @@ erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.3.9", feature
 escape-hatch = []
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.9", default-features = false, features = ["shader"] }
-# Linux 的 wgpu 弹幕呈现实验：gpu_view + GpuRenderer；Android 后端还没实现。
-nsh-gpu = "0.9"
+nsh-platform-linux = { version = "0.10", default-features = false }
+wgpu-hal = "=29.0.3"
 bytemuck = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.9", default-features = false }
+nsh-platform-windows = { version = "0.10", default-features = false }
 [target.'cfg(target_os = "android")'.dependencies]
+nsh-platform-android = { version = "0.10", default-features = false }
 # 注意 crate 名：nsh 的 Android 后端自称 `nsh`（`use nsh::jni::…`），所以这里用
 # `package` 改键名，写法和 Linux / Windows 那两个 `nsh-platform-*` 不同。
-nsh = { package = "nsh-platform-android", version = "0.9", default-features = false }
 [dev-dependencies]
 libc = "0.2"
 
@@ -96,9 +96,5 @@ members = ["examples/nsh_erika_demo"]
 #
 # ⚠️ 这里和上面的 erika **必须同一个来源**（同 tag / 同 branch），否则 HAL 和引擎可能来自
 # 不同 commit。本地改 wgpu-hal 时才临时换成 `path = "../liberika/third_party/wgpu-hal"`。
-#
-# 也不用 `[paths]`（`.cargo/config.toml`）覆盖：那是在解析之后硬改源码位置，会带一条
-# "path override … has altered the original list of dependencies" 警告，而且配置不入 git，
-# 别人 clone 下来编不过。`[patch]` 在解析阶段换源，lock 里记的是真实来源。
 [patch.crates-io]
-wgpu-hal = { path = "../liberika/third_party/wgpu-hal" }
+wgpu-hal = { git = "https://github.com/AimesSoft/liberika", branch = "main" }

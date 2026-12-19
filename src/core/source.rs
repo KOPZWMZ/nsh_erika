@@ -171,7 +171,7 @@ pub(crate) struct FrameSlot {
 /// }
 /// last = Some((cur, now));
 /// ```
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FrameCounters {
     /// **解出**的帧数（上游 `decoded_video_frames`）：只有真的解出新内容才 +1。
     ///
