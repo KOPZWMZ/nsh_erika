@@ -1,0 +1,11 @@
+{
+    "id": "com.example.demo_lifecycle",
+    "name": "demo_lifecycle",
+    "rust": ".",
+    "root": "App",
+    "android": {
+        "libraries": [
+            "../../.vendor/libcxx-shared.aar"
+        ]
+    }
+}

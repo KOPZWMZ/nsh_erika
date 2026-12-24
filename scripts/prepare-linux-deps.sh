@@ -9,11 +9,6 @@
 # 打补丁的 `wgpu-hal` 有**两份**，原因见 `.cargo/config.toml` 里的长注释：
 #   - `Cargo.toml` 的 `[patch.crates-io]`（git 指向同一个 tag）：给 `cargo` / `cargo run` /
 #     外部消费者用，跟着仓库走；
-#   - 本脚本生成 `.vendor/wgpu-hal` + `.cargo/config.toml` 的 `paths`：**只给 `nsh run`**。
-#     nsh 0.5.0 把生成的 `.nsh/rust/Cargo.toml` 当 workspace 根，而 cargo 只认根 manifest 里的
-#     `[patch]` —— 应用自己那份会被忽略，`nsh run` 于是拿不到补丁版 HAL。
-# 代价是 `paths` 会带一条 "path override … has altered the original list of dependencies" 警告；
-# 等 nsh 支持带 patch 之后，第二份就可以删。
 #
 # 用法：
 #   bash scripts/prepare-linux-deps.sh           # 幂等，已就绪就跳过
@@ -112,11 +107,6 @@ say "checkout: $checkout"
 
 # ── 2. .cargo/config.toml（不进 git）─────────────────────────────────────
 want_cfg='# 由 scripts/prepare-linux-deps.sh 生成：本机构建前置，不进 git。
-#
-# `paths` 只服务 `nsh run`（它生成的 workspace 根不认应用 manifest 里的 [patch]）；
-# `cargo` / `cargo run` / 外部消费者走 Cargo.toml 的 `[patch.crates-io]`。
-paths = [".vendor/wgpu-hal"]
-
 [env]
 ERIKA_LIBASS_DIR = { value = ".vendor/libass", relative = true }'
 if [ ! -f "$cfg" ]; then
@@ -124,9 +114,24 @@ if [ ! -f "$cfg" ]; then
   mkdir -p "$root/.cargo"
   printf '%s\n' "$want_cfg" >"$cfg"
 elif ! grep -qF 'ERIKA_LIBASS_DIR' "$cfg"; then
-  echo "错误：$cfg 已存在但没有设 ERIKA_LIBASS_DIR，为免覆盖你的配置，请手工补上：" >&2
-  printf '%s\n\n' "$want_cfg" >&2
-  exit 1
+  # 已有配置（比如本机的 Android 工具链 / 本地 liberika 的 paths 覆盖）不覆盖，
+  # 只把 ERIKA_LIBASS_DIR 补进已有的 [env]（没有就新开一节）。
+  say "在已有的 .cargo/config.toml 里补 ERIKA_LIBASS_DIR"
+  awk '
+    { print }
+    !done && $0 == "[env]" {
+      print "ERIKA_LIBASS_DIR = { value = \".vendor/libass\", relative = true }"
+      done = 1
+    }
+    END {
+      if (!done) {
+        print ""
+        print "[env]"
+        print "ERIKA_LIBASS_DIR = { value = \".vendor/libass\", relative = true }"
+      }
+    }
+  ' "$cfg" >"$cfg.new"
+  mv "$cfg.new" "$cfg"
 fi
 
 # ── 3. 幂等判据：erika ref 名 + libass 补丁集 hash ────────────────────────────────

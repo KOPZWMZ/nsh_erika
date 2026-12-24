@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# 量 player 示例跑起来之后的 CPU / GPU 占用。
+# 量某个 demo 跑起来之后的 CPU / GPU 占用（四个 demo 通用，用 PKG 选）。
 #
-#   ./measure.sh                          # 环境变量 TEST_VIDEO 就是片源
-#   TEST_VIDEO=/path/to.mkv ./measure.sh
-#   SECONDS_TO_RUN=20 WARMUP=8 ./measure.sh
+#   PKG=nsh-app-erika-demo-handle ./examples/measure.sh      # 缺省就是它
+#   PKG=nsh-app-erika-demo-danmaku TEST_DANMAKU=off ./examples/measure.sh
+#   SECONDS_TO_RUN=20 WARMUP=8 ./examples/measure.sh
 #
 # 也可以量一个**已经在跑的**进程（不改它的代码、不用重新启动）：
 #
-#   MEASURE_PID=$(pgrep -f nsh-app-erika-demo) ./measure.sh
+#   MEASURE_PID=$(pgrep -f nsh-app-erika-demo-handle) ./examples/measure.sh
 #
 # 这种模式下 WARMUP 只用来等一下（让你先切到播放页），不会杀进程。
 #
@@ -22,6 +22,8 @@ set -uo pipefail
 
 SECONDS_TO_RUN=${SECONDS_TO_RUN:-15}
 WARMUP=${WARMUP:-6}
+# 哪个 demo 的二进制（examples/demo_<name> 的包名）。
+PKG=${PKG:-nsh-app-erika-demo-handle}
 CLK_TCK=$(getconf CLK_TCK)
 LOG=/dev/null
 
@@ -38,10 +40,10 @@ if [[ -n ${MEASURE_PID:-} ]]; then
 else
     # 二进制：显式给 BIN，或者问 cargo 要（它知道你的 target-dir 配在哪）
     if [[ -z ${BIN:-} ]]; then
-        BIN=$(cargo build --message-format=json 2>/dev/null \
+        BIN=$(cargo build -p "$PKG" --message-format=json 2>/dev/null \
             | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
     fi
-    BIN=${BIN:-./target/debug/nsh-app-erika-demo}
+    BIN=${BIN:-./target/debug/$PKG}
     LOG=$(mktemp /tmp/nsh-erika-measure.XXXXXX.log)
 
     if [[ ! -x $BIN ]]; then

@@ -117,7 +117,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -128,7 +128,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -394,7 +394,7 @@ dependencies = [
  "maybe-owned",
  "rustix",
  "rustix-linux-procfs",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
  "winx",
 ]
 
@@ -757,7 +757,6 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "erika"
 version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?branch=main#00151193ce6a6eb3c795cac898dec6c4f41af3ed"
 dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
@@ -807,7 +806,6 @@ dependencies = [
 [[package]]
 name = "erika_ffmpeg_sys"
 version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?branch=main#00151193ce6a6eb3c795cac898dec6c4f41af3ed"
 dependencies = [
  "bindgen 0.72.1",
  "libc",
@@ -817,7 +815,6 @@ dependencies = [
 [[package]]
 name = "erika_plugin"
 version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?branch=main#00151193ce6a6eb3c795cac898dec6c4f41af3ed"
 dependencies = [
  "regex",
  "serde",
@@ -831,7 +828,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1150,7 +1147,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2206,18 +2203,55 @@ dependencies = [
 ]
 
 [[package]]
-name = "nsh-app-erika-demo"
+name = "nsh-app-erika-demo-danmaku"
 version = "0.3.0"
 dependencies = [
- "env_logger",
- "libc",
  "nsh-base",
  "nsh-core",
  "nsh-erika",
+ "nsh-erika-demo-common",
  "nsh-platform-linux",
  "nsh-platform-macos",
  "nsh-platform-windows",
- "windows",
+]
+
+[[package]]
+name = "nsh-app-erika-demo-handle"
+version = "0.3.0"
+dependencies = [
+ "nsh-base",
+ "nsh-core",
+ "nsh-erika",
+ "nsh-erika-demo-common",
+ "nsh-platform-linux",
+ "nsh-platform-macos",
+ "nsh-platform-windows",
+]
+
+[[package]]
+name = "nsh-app-erika-demo-lifecycle"
+version = "0.3.0"
+dependencies = [
+ "nsh-base",
+ "nsh-core",
+ "nsh-erika",
+ "nsh-erika-demo-common",
+ "nsh-platform-linux",
+ "nsh-platform-macos",
+ "nsh-platform-windows",
+]
+
+[[package]]
+name = "nsh-app-erika-demo-props"
+version = "0.3.0"
+dependencies = [
+ "nsh-base",
+ "nsh-core",
+ "nsh-erika",
+ "nsh-erika-demo-common",
+ "nsh-platform-linux",
+ "nsh-platform-macos",
+ "nsh-platform-windows",
 ]
 
 [[package]]
@@ -2314,6 +2348,20 @@ dependencies = [
  "nsh-platform-windows",
  "serde_json",
  "wgpu-hal",
+]
+
+[[package]]
+name = "nsh-erika-demo-common"
+version = "0.3.0"
+dependencies = [
+ "env_logger",
+ "nsh-base",
+ "nsh-core",
+ "nsh-erika",
+ "nsh-platform-linux",
+ "nsh-platform-macos",
+ "nsh-platform-windows",
+ "windows",
 ]
 
 [[package]]
@@ -3019,7 +3067,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3317,7 +3365,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3567,7 +3615,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4409,7 +4457,6 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "29.0.3"
-source = "git+https://github.com/AimesSoft/liberika?branch=main#00151193ce6a6eb3c795cac898dec6c4f41af3ed"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -4489,7 +4536,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

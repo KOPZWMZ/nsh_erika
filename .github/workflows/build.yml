@@ -35,6 +35,11 @@ jobs:
           cargo check --all-targets
           cargo check --all-targets --features escape-hatch
 
+      # examples/ 下四个 demo + 共用 crate 也是 workspace 成员；默认 members 只有根 package，
+      # 所以 `cargo check --all-targets` 编不到它们，这里单独查一遍。
+      - name: 示例编译体检（workspace，硬失败）
+        run: cargo check --workspace --all-targets
+
       - name: 单元测试（毫秒级，硬失败）
         run: cargo test --lib
 

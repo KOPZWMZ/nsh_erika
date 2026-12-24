@@ -1,0 +1,11 @@
+{
+    "id": "com.example.demo_danmaku",
+    "name": "demo_danmaku",
+    "rust": ".",
+    "root": "App",
+    "android": {
+        "libraries": [
+            "../../.vendor/libcxx-shared.aar"
+        ]
+    }
+}

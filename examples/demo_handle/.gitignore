@@ -1,0 +1,5 @@
+.nsh/
+target/
+cache/
+Cargo.lock
+/vendor

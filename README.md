@@ -100,11 +100,15 @@ nsh_erika::erika_video().src(uri).playing(true).volume(0.8)
   带上，`System.loadLibrary("nsh")` 在动态链接阶段就失败、App 无日志秒退。两个命令：
   `bash scripts/prepare-android-deps.sh`（从 NDK 取这颗 .so 包成 AAR）、
   `bash scripts/prepare-android-deps.sh verify`（检查 `DT_NEEDED` 有没有人兑付）。
-  脚本会要 `nsh.json` 里有 `"android": { "libraries": ["vendor/libcxx-shared.aar"] }`。
+  脚本生成一份共享的 `.vendor/libcxx-shared.aar`，四个 `nsh.json` 都写 `"android": { "libraries": ["../../.vendor/libcxx-shared.aar"] }`。
 - **元素要做成视频比例**：erika 会把画面铺满 `SurfaceView` 的整个窗口 —— 比例不对就拉伸、
   弹幕字幕溢到黑边。用 `player.video_size()` 或 `aspect_ratio` 定盒。
 - **没有帧载荷**：帧槽在 Android 上永远是空的（宿主拿不到像素），`frame_counters()` 照样有值；
   panic 会进 logcat（tag `nsh`）。
+- **切后台自动暂停 + 播放页常亮**：组件自己挂 `ActivityLifecycleCallbacks` —— 按 Home / 切 App /
+  锁屏 → `onActivityStopped` → 暂停（同时停掉 vsync 唤醒源）；回前台**不自动续播**，等用户手动点。
+  弹系统对话框 / 下拉通知栏只 pause 不 stop，不会暂停。播放页挂载期间 `setKeepScreenOn(true)`，
+  卸载清掉。转屏 / 分屏重建的 stop 由 `isChangingConfigurations()` 过滤，不当作后台。
 
 ## 引擎生命周期
 
@@ -112,7 +116,7 @@ nsh_erika::erika_video().src(uri).playing(true).volume(0.8)
 `/dev/dri` fd + 4 个驱动线程（FFmpeg 侧，见 CHANGELOG 0.3.1），所以引擎只建一次 —— 离开播放页
 记得 `stop()`（常驻引擎不随句柄销毁）。其它平台仍是"每页一台、卸载即销毁"。
 想**显式**要常驻就用 `ErikaPlayer::new_static()`（任何平台可用，返回**无票**句柄：组件只显示、
-不认领）。完整 API 见 [docs/api.md](docs/api.md)，可跑的完整示例见 [`examples/nsh_erika_demo`](examples/nsh_erika_demo)。
+不认领）。完整 API 见 [docs/api.md](docs/api.md)，可跑的示例见 [`examples/`](examples/README.md)（四个小 demo：props / 句柄 / 生命周期内存 / 弹幕层）。
 
 ## 重点注意
 
@@ -120,8 +124,9 @@ nsh_erika::erika_video().src(uri).playing(true).volume(0.8)
   （`new_static()` 的常驻句柄除外，重建只是重新绑定画面）。
 - **合成模式下弹幕帧率 = 输出帧率**：要 60 的弹幕就 `FrameRate::Fps60`；要"视频 24 + 弹幕 60"
   用独立弹幕层 `danmaku_layer`（两者别同时开）。
-- **`nsh run` 时 manifest 里的 `[patch]` 不生效**：nsh 生成的 manifest 才是 workspace 根，
-  要在 `.cargo/config.toml` 里加 `paths = [".vendor/wgpu-hal"]`（脚本会写）。
+- **`nsh run` / `nsh build` 的 `[patch]` 写在 app 的 `Cargo.toml` 里**（四个 demo 各带一份）：
+  nsh 生成的 manifest 才是 workspace 根，它只带 app manifest（`nsh.json` 旁边那份）的
+  `[patch]`，不看仓库根的。少一份就会拿到 crates.io 的 wgpu-hal。
 - **上游类型只从 `nsh_erika::erika` 拿**：别在 `Cargo.toml` 里再依赖 liberika，git rev 对不齐
   就是两个 crate、两套类型。
 - **出帧不可用只上报、不降级**：原因写进 `player.status().error` / `simple::VideoEvent::Error`，

@@ -2,5 +2,6 @@
 /.cargo
 /.vendor
 /.vscode
+/.winc
 /dev_doc
 .env*

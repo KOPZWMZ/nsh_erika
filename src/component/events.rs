@@ -33,6 +33,7 @@
 use nsh_core::prelude::*;
 
 use crate::ErikaPlayer;
+use crate::core::source::FrameCounters;
 use crate::events::ErikaEvent;
 use crate::state::ErikaProgress;
 use erika::{PlayerState, TrackInfo, TrackKind, TrackSelection};
@@ -138,6 +139,31 @@ pub struct VideoProgress {
     pub duration_ms: Option<u64>,
 }
 
+/// 一份帧计数器快照（和 [`ErikaPlayer::frame_counters`] 同一份数据）。
+///
+/// 句柄路线直接读 `frame_counters()`；**props 路线没有句柄**，组件每秒把它推成
+/// [`VideoEvent::Frames`] 事件。三个数都是**单调递增、不清零**的累计值 —— 速率自己差分
+/// （两次相减 ÷ 间隔秒数）。
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct VideoFrames {
+    /// 引擎出帧次数（≈ 节拍数，含被帧槽合并掉的）。
+    pub rendered: u64,
+    /// 真的解出新内容的次数（≈ 源帧率）。
+    pub decoded: u64,
+    /// 真的上屏次数（宿主的 tick / draw 上报的）。
+    pub presented: u64,
+}
+
+impl From<FrameCounters> for VideoFrames {
+    fn from(counters: FrameCounters) -> Self {
+        Self {
+            rendered: counters.rendered,
+            decoded: counters.decoded,
+            presented: counters.presented,
+        }
+    }
+}
+
 impl From<ErikaProgress> for VideoProgress {
     fn from(progress: ErikaProgress) -> Self {
         Self {
@@ -197,6 +223,11 @@ pub enum VideoEvent {
     SelectionChange(SelectedTracks),
     /// 出错了（全文；和 `status.error` 是同一份文案）。
     Error(SharedString),
+    /// 帧计数器快照：**每秒一次**（跟着 10Hz 的进度节拍，每 10 条进度带一份）。
+    ///
+    /// 和 `ErikaPlayer::frame_counters()` 同一份数据；props 路线没有句柄，读不到那个方法，
+    /// 所以组件替它推出来。累计值，速率自己差分。
+    Frames(VideoFrames),
 }
 
 /// 把三条订阅通道接到组件事件上，并补发一次快照。
@@ -250,12 +281,26 @@ pub(crate) fn wire(player: &ErikaPlayer, cx: Scope<VideoEvent>) {
     }
 
     // ③ 进度：10Hz，值引擎已经算好。
+    //
+    // 顺手带上帧计数器：`frame_counters()` 是**直读**、没有推送通道，所以跟着进度节拍
+    // 每 10 条（≈1s）读一次，发一份 `Frames`。暂停时进度不来（计数器也不动），不发。
     let mut progress = player.subscribe_progress();
-    spawn(async move {
-        while let Some(progress) = progress.next().await {
-            cx.emit(VideoEvent::Progress(progress.into()));
-        }
-    });
+    {
+        let player = player.clone();
+        spawn(async move {
+            let mut ticks = 0u8;
+            while let Some(progress) = progress.next().await {
+                cx.emit(VideoEvent::Progress(progress.into()));
+                ticks = ticks.wrapping_add(1);
+                if ticks >= 10 {
+                    ticks = 0;
+                    if let Some(counters) = player.frame_counters() {
+                        cx.emit(VideoEvent::Frames(counters.into()));
+                    }
+                }
+            }
+        });
+    }
 }
 
 /// 全量轨道列表（`TracksChange` 的载荷）。
@@ -301,6 +346,20 @@ mod tests {
         assert_eq!(mapped.video, Some(0));
         assert_eq!(mapped.audio, Some(2));
         assert_eq!(mapped.subtitle, None);
+    }
+
+    #[test]
+    fn frames_map_three_counters() {
+        let counters = FrameCounters {
+            decoded: 24,
+            rendered: 25,
+            presented: 23,
+        };
+        let mapped = VideoFrames::from(counters);
+        assert_eq!(
+            (mapped.rendered, mapped.decoded, mapped.presented),
+            (25, 24, 23)
+        );
     }
 
     #[test]

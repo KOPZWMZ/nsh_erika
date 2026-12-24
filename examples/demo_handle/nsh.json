@@ -1,0 +1,11 @@
+{
+    "id": "com.example.demo_handle",
+    "name": "demo_handle",
+    "rust": ".",
+    "root": "App",
+    "android": {
+        "libraries": [
+            "../../.vendor/libcxx-shared.aar"
+        ]
+    }
+}

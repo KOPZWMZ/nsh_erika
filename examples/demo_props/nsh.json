@@ -1,0 +1,11 @@
+{
+    "id": "com.example.demo_props",
+    "name": "demo_props",
+    "rust": ".",
+    "root": "App",
+    "android": {
+        "libraries": [
+            "../../.vendor/libcxx-shared.aar"
+        ]
+    }
+}

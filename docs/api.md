@@ -37,7 +37,7 @@ view()
 | 你要的东西 | 路径 |
 |---|---|
 | **简化模式的入口**（画面 / props） | `nsh_erika::{erika_video, ErikaVideo, ErikaVideoProps}` |
-| **简化模式的数据结构**（`src` 载荷 / 命令 / 事件） | `nsh_erika::simple::*`（`MediaSource`、`CommandRequest`、`VideoCommand`、`VideoEvent`、`VideoState`、`VideoProgress`、`VideoTrack` …） |
+| **简化模式的数据结构**（`src` 载荷 / 命令 / 事件） | `nsh_erika::simple::*`（`MediaSource`、`CommandRequest`、`VideoCommand`、`VideoEvent`、`VideoState`、`VideoProgress`、`VideoFrames`、`VideoTrack` …） |
 | 播放器句柄 / 注册 / 控件名 / **画面（句柄路线）** | `nsh_erika::{ErikaPlayer, erika_video_for, register, COMPONENT_NAME, PlatformComponents}` |
 | 打开媒体的请求、播放状态 | `nsh_erika::{MediaRequest, PlayerState}`（高频，特意留在根上） |
 | 弹幕：句柄 + 快照 + 五组样式 | `nsh_erika::danmaku::*` |
@@ -272,7 +272,7 @@ erika_video().src(uri).command(move || command.get())
 
 **UI 推荐做法**：低频界面 `set_interval(200ms)` 拉一次就够（按钮按下时再乐观写一遍）；
 要"发生那一刻立刻反应"（播完切下一集、缓冲指示器、错误提示）就订阅事件，见上面三条通道。
-示例见 [`examples/nsh_erika_demo`](../examples/nsh_erika_demo)。
+示例见 [`examples/`](../examples/README.md)（`demo_handle` 是句柄路线的完整一页）。
 
 ```rust
 let playing = signal(player.is_playing());
@@ -376,6 +376,10 @@ owner。所以：**卸载 = 关机**（摘表 + `engine.stop()`）；没人认�
 
 页面级就够了：离开播放页 → 组件卸载 → 引擎跟着没。只有当你要**离开播放页还继续出声出画**
 （后台播放 / 画中画 / 迷你播放器）时，才需要把画面元素和句柄抬到应用级常驻。
+
+**Android 的前后台由组件自己管**：进后台（`onActivityStopped`）→ 暂停 + 停 vsync；回前台只
+重启 vsync，**不自动续播**（要续播由页面把 `playing` prop 绑定到用户意图）。播放页挂载期间
+屏幕常亮，卸载即清。应用层不用写生命周期代码。
 
 ---
 

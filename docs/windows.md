@@ -86,7 +86,7 @@ third_party/dist/x86_64-pc-windows-msvc/lgpl/
 
 ```powershell
 cargo check --all-targets
-cargo run -p nsh-app-erika-demo
+cargo run -p nsh-app-erika-demo-handle
 ```
 
 示例的环境变量：
@@ -96,7 +96,7 @@ $env:TEST_VIDEO   = "D:\media\video.mkv"
 $env:TEST_DANMAKU             = "D:\media\danmaku.json"   # 或者 "off" 不挂弹幕
 $env:NSH_ERIKA_TRACE = "1"
 $env:RUST_LOG        = "info"
-cargo run -p nsh-app-erika-demo
+cargo run -p nsh-app-erika-demo-handle
 ```
 
 ### ⚠️ 日志看不见的两种情况

@@ -29,7 +29,9 @@ libc = "0.2.191"
 # Linux 另需两样东西（见文件末尾的 `[patch.crates-io]` 和 `scripts/prepare-linux-deps.sh`）：
 #   - 打补丁的 `wgpu-hal`：Vulkan 直接导入要用 `Texture::set_external_initial_usage`；
 #   - 补丁版 libass：`erika/build.rs` 断言它存在（系统 libass 缺"有序内存字体回退"）。
-erika = { git = "https://github.com/AimesSoft/liberika", branch = "main", features = ["wgpu"] }
+# 本地开发：走本地 liberika 工作副本（发版/CI 换回被注释掉的那行 git）
+# erika = { git = "https://github.com/AimesSoft/liberika", branch = "main", features = ["wgpu"] }
+erika = { path = "../liberika/crates/erika", features = ["wgpu"] }
 
 [features]
 # 逃生舱：默认关闭 —— 打开才导出"绕过封装"的那批 API（见 docs/api.md「逃生舱」）。
@@ -88,7 +90,13 @@ name = "frame_output"
 required-features = ["escape-hatch"]
 
 [workspace]
-members = ["examples/nsh_erika_demo"]
+members = [
+    "examples/demo_common",
+    "examples/demo_lifecycle",
+    "examples/demo_props",
+    "examples/demo_handle",
+    "examples/demo_danmaku",
+]
 
 # Cargo **不会**把依赖仓库里的 `[patch.crates-io]` 传下来 —— 外部消费者必须自己写一份
 # （liberika `docs/linux.zh.md`「仓库外的 Cargo workspace」）。Linux 的 Vulkan 直接导入要
@@ -96,5 +104,13 @@ members = ["examples/nsh_erika_demo"]
 #
 # ⚠️ 这里和上面的 erika **必须同一个来源**（同 tag / 同 branch），否则 HAL 和引擎可能来自
 # 不同 commit。本地改 wgpu-hal 时才临时换成 `path = "../liberika/third_party/wgpu-hal"`。
+#
+# ⚠️ `nsh run` / `nsh build` 的 workspace 根是 nsh 生成的 manifest，它只带 **app 自己 manifest**
+# （即每个 demo 的 `Cargo.toml`）里的 `[patch]` —— 所以四个 demo 的 Cargo.toml 里各带一份同样的。
+# 少了它就会拿到 crates.io 的 wgpu-hal，erika 报 `set_external_initial_usage` 找不到。
+# 从仓库根 `cargo` 构建时用下面这份；demo 里那几份在非根 package 里会被 cargo 忽略（只是一条
+# "patch for the non root package" 警告），不影响。
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/AimesSoft/liberika", branch = "main" }
+# 本地开发：走本地 liberika 工作副本（发版/CI 换回被注释掉的那行 git）
+# wgpu-hal = { git = "https://github.com/AimesSoft/liberika", branch = "main" }
+wgpu-hal = { path = "../liberika/third_party/wgpu-hal" }

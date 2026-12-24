@@ -551,6 +551,17 @@ impl ViewSource {
     pub(crate) fn display_tick(&self) {
         self.wake();
     }
+
+    /// 生命周期：进后台时暂停（Android 的 `onActivityStopped` 调进来，见 `android/lifecycle.rs`）。
+    ///
+    /// 和 [`display_tick`](Self::display_tick) 一样是"发一条命令就回"：走同一条引擎命令通道，
+    /// 不阻塞 UI 线程；引擎已经退出时静默失败（和 `ErikaPlayer::pause` 同语义）。
+    #[cfg(target_os = "android")]
+    pub(crate) fn pause(&self) {
+        let _ = self
+            .engine
+            .send_cmd(ErikaCmd::Playback(crate::core::cmd::PlaybackCmd::Pause));
+    }
     fn wake(&self) {
         let _ = self.engine.send_cmd(ErikaCmd::DisplayTick);
     }

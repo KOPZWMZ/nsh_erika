@@ -150,14 +150,14 @@ CXXFLAGS_x86_64_unknown_linux_gnu = "-fPIC"
 ## 3. 构建与运行
 
 ```sh
-cargo check --all-targets          # 编译体检
-cargo run -p nsh-app-erika-demo    # 从仓库根跑示例
+cargo check --all-targets                   # 编译体检
+cargo run -p nsh-app-erika-demo-handle      # 从仓库根跑一个示例（四个 demo 见 examples/README.md）
 ```
 
 示例里用环境变量换片源：
 
 ```sh
-cd examples/nsh_erika_demo
+cd examples/demo_danmaku
 TEST_VIDEO=/path/to/video.mkv TEST_DANMAKU=/path/to/danmaku.json nsh run
 TEST_DANMAKU=off TEST_VIDEO=/path/to/video.mkv nsh run      # 不挂弹幕（量性能的对照组）
 ```

@@ -17,15 +17,18 @@
 #
 # 环境变量：
 #   ANDROID_NDK_HOME    NDK 根目录（缺省依次找 /opt/android-ndk、~/Android/Sdk/ndk/*）
-#   NSH_ERIKA_APP       app 目录（缺省 examples/nsh_erika_demo）
+#   NSH_ERIKA_APP       app 目录（缺省 = 所有带 nsh.json 的 examples/*/：四个 demo 都做）
+#
+# AAR 是**一份共享的**：`<repo>/.vendor/libcxx-shared.aar`；四个 demo 的 nsh.json 都指它
+# （`"libraries": ["../../.vendor/libcxx-shared.aar"]`）。
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP="${NSH_ERIKA_APP:-$REPO/examples/nsh_erika_demo}"
-AAR="$APP/vendor/libcxx-shared.aar"
-
+AAR="$REPO/.vendor/libcxx-shared.aar"
+# 下面两个由 verify 的循环按 app 赋值。
+APP=""
 # Rust target 里 app 的 cdylib 与 nsh 的 staging 目录（verify 用）。
-STAGING="$APP/.nsh/rust/android-rust-release/lib"
+STAGING=""
 
 die() { echo "error: $*" >&2; exit 1; }
 say() { echo "== $*"; }
@@ -49,7 +52,6 @@ TOOLCHAIN_BIN="$PREBUILT/bin"
 ABIS="arm64-v8a:aarch64-linux-android armeabi-v7a:arm-linux-androideabi x86:i686-linux-android x86_64:x86_64-linux-android"
 
 prepare() {
-    [ -d "$APP" ] || die "没有 app 目录：$APP"
     say "NDK  $NDK"
 
     local pairs="" abi triple src
@@ -95,24 +97,30 @@ with zipfile.ZipFile(out) as z:
 PY
 
     say "检查 nsh.json"
-    local nsh_json="$APP/nsh.json"
-    [ -f "$nsh_json" ] || die "没有 $nsh_json"
-    if grep -q 'libcxx-shared\.aar' "$nsh_json"; then
-        echo "  已声明 vendor/libcxx-shared.aar"
-    else
-        cat >&2 <<'EOF'
+    local app nsh_json
+    while IFS= read -r app; do
+        nsh_json="$app/nsh.json"
+        [ -f "$nsh_json" ] || die "没有 $nsh_json"
+        if grep -q 'libcxx-shared\.aar' "$nsh_json"; then
+            echo "  ${app#"$REPO"/}: 已声明 $(grep -o '[^"]*libcxx-shared\.aar' "$nsh_json" | head -1)"
+        else
+            cat >&2 <<'EOF'
   还没声明。在 nsh.json 的顶层加：
 
-      "android": { "libraries": ["vendor/libcxx-shared.aar"] }
+      "android": { "libraries": ["../../.vendor/libcxx-shared.aar"] }
 
 EOF
-        exit 1
-    fi
+            exit 1
+        fi
+    done < <(apps)
     say "好了。换 NDK、或给 app 加 ABI 之后，重跑这个脚本。"
 }
 
-verify() {
-    [ -d "$STAGING" ] || die "没有 staging 目录 $STAGING —— 先构建一次 Android 包"
+verify_one() {
+    if [ ! -d "$STAGING" ]; then
+        echo "  还没构建过 Android 包（$STAGING），跳过"
+        return 0
+    fi
     [ -x "$TOOLCHAIN_BIN/llvm-readelf" ] || die "NDK 里没有 llvm-readelf：$TOOLCHAIN_BIN"
 
     local apk=""
@@ -166,6 +174,31 @@ verify() {
     done
 
     [ -n "$apk" ] && say "APK $(realpath --relative-to="$REPO" "$apk")"
+    return $rc
+}
+
+# 四个 demo 的 app 目录（带 nsh.json 的 examples/*/）。
+apps() {
+    if [ -n "${NSH_ERIKA_APP:-}" ]; then
+        printf '%s\n' "$NSH_ERIKA_APP"
+    else
+        local dir
+        for dir in "$REPO"/examples/*/; do
+            [ -f "${dir}nsh.json" ] && printf '%s\n' "${dir%/}"
+        done
+    fi
+}
+
+verify() {
+    local app rc=0 any=0
+    while IFS= read -r app; do
+        any=1
+        APP="$app"
+        STAGING="$APP/.nsh/rust/android-rust-release/lib"
+        say "app: ${APP#"$REPO"/}"
+        verify_one || rc=1
+    done < <(apps)
+    [ "$any" = 1 ] || die "找不到 app（examples/*/nsh.json）"
     return $rc
 }
 

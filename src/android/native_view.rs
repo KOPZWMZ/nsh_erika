@@ -67,7 +67,7 @@ use nsh::{ComponentContext, ComponentFactory, NativeComponent, proxy};
 use nsh_core::JsonValue;
 
 use crate::android::frames::NativeWindow;
-use crate::android::vsync;
+use crate::android::lifecycle;
 use crate::core::source::ViewSource;
 
 /// 注册用的工厂（`lib.rs::register` 拿它注册 `erika.video`）。
@@ -109,11 +109,11 @@ pub(crate) struct ErikaView {
     wired: Option<Wired>,
     /// 和回调共享的那份状态。
     shared: Arc<Mutex<Shared>>,
-    /// 每显示帧敲一次门的起搏器（`Choreographer`，见 `android/vsync.rs`）。
+    /// 视图的"活性"：Activity 前后台 + vsync 唤醒源（见 `android/lifecycle.rs`）。
     ///
-    /// 它自己续投回调，所以必须活到组件销毁；`Drop` 只置停止标志，
-    /// 下一帧自己不再续投。
-    vsync: Option<vsync::VsyncTicker>,
+    /// 必须活到组件销毁：`Proxy` 一 drop，Java 侧的回调就变空操作。
+    /// 挂载时起 vsync；进后台停 vsync 并暂停；回前台重启 vsync（不自动续播）。
+    lifecycle: Option<lifecycle::Lifecycle>,
     #[allow(dead_code)]
     context: ComponentContext,
 }
@@ -173,6 +173,13 @@ impl ErikaView {
                 signature,
                 &[JValue::Object(android_context.as_obj())],
             )?;
+            // 播放页在，屏幕就别熄：setKeepScreenOn 是 View 的属性（窗口不可见时 flag
+            // 自动失效），跟挂载/卸载走，不用碰 Activity。
+            if let Err(error) =
+                env.call_method(&view, "setKeepScreenOn", "(Z)V", &[JValue::Bool(1)])
+            {
+                log::warn!("erika.video(android): setKeepScreenOn(true) 失败: {error}");
+            }
             let density = density_of(env, &android_context)?;
             // 回调由 `java.lang.reflect.Proxy` 接住，落到 Rust（[`on_view`]），
             // 这样我们不用往 APK 里塞 Java 类。
@@ -249,28 +256,42 @@ impl ErikaView {
             Err(error) => log::warn!("erika.video(android): 读显示器刷新率失败: {error}"),
         }
 
-        // Choreographer 回调 = **唤醒源**（Android 上默认启用）。必须在 UI 线程注册
-        // （组件构造正好在 UI 线程）。失败只记一行 —— 拍子不该影响播放。
+        // 生命周期 + vsync 唤醒源（见 `android/lifecycle.rs`）：必须在 UI 线程起
+        // （组件构造正好在 UI 线程）。失败只记一行 —— 拍子 / 暂停不该影响播放。
         //
-        // 每格只发一条命令（微秒级），渲染照旧在引擎线程。
-        let vsync_ticker = {
-            let shared = shared.clone();
-            let sink: vsync::FrameSink = Box::new(move || {
-                let state = lock(&shared);
+        // 每格只发一条命令（微秒级），渲染照旧在引擎线程。进后台时 lifecycle 会停
+        // ticker 并调 `on_background`（暂停）；回前台只重启 ticker，**不自动续播**。
+        let lifecycle = {
+            let wake_shared = shared.clone();
+            let wake = move || {
+                let state = lock(&wake_shared);
                 let Some(source) = state.source.as_ref() else {
                     return; // 还没绑播放器 / 已解绑：没有引擎可叫
                 };
-                // ⚠️ **窗口没了也要叫**：tick 现在是引擎唯一的唤醒源，而它同时也是
+                // ⚠️ **窗口没了也要叫**：tick 是引擎唯一的唤醒源，而它同时也是
                 // **音频泵**（`pump_frame` 在没有 surface 时只泵音频、不绘制）。
                 // 这里早退过一次，后果是：surface 一摘（页面重建、窗口短暂消失），
                 // 引擎就再也不被叫醒 → 音频环塞满 192/192 → 10 秒后
                 // `audio frame consumer remained full` → playback error，整条播放死掉。
+                // （进后台时 ticker 是**停掉**的，这条只适用于前台无 surface 的情形。）
                 source.display_tick();
-            });
-            match context.with_env(|env| vsync::start(env, sink)) {
-                Ok(ticker) => Some(ticker),
+            };
+            let background_shared = shared.clone();
+            let on_background = move || {
+                let source = {
+                    let state = lock(&background_shared);
+                    state.source.clone()
+                };
+                if let Some(source) = source {
+                    source.pause();
+                }
+            };
+            match context
+                .with_env(|env| lifecycle::start(env, &android_context, wake, on_background))
+            {
+                Ok(lifecycle) => Some(lifecycle),
                 Err(error) => {
-                    log::warn!("erika.video(android): vsync 唤醒源启动失败: {error}");
+                    log::warn!("erika.video(android): 生命周期监听启动失败: {error}");
                     None
                 }
             }
@@ -291,7 +312,7 @@ impl ErikaView {
                     view,
                     wired: Some(wired),
                     shared,
-                    vsync: vsync_ticker,
+                    lifecycle,
                     context,
                 }
             }
@@ -312,7 +333,7 @@ impl ErikaView {
                     view,
                     wired: None,
                     shared,
-                    vsync: vsync_ticker,
+                    lifecycle,
                     context,
                 }
             }
@@ -354,10 +375,17 @@ impl NativeComponent for ErikaView {
     }
 
     fn destroy(&mut self, env: &mut JNIEnv<'_>) {
-        // 探针的 Choreographer 回调会一直续投，所以在这里就停（`Drop` 只置标志，
-        // 真正不再排队发生在下一帧；这里显式放掉，销毁后不再有 vsync 回调进来）。
-        if self.vsync.take().is_some() {
-            log::info!("erika.video(android): vsync 唤醒源已停止");
+        // 生命周期监听 + vsync ticker 一起收（`Lifecycle::stop` 注销 Activity 回调并停
+        // ticker；`Drop` 只兜底置标志，真正不再排队发生在下一帧）。
+        if let Some(mut lifecycle) = self.lifecycle.take() {
+            lifecycle.stop(env);
+            log::info!("erika.video(android): 生命周期监听 / vsync 已停止");
+        }
+        // 组件没了就不要再占着"屏幕常亮"（窗口 flag 本来也会随 View 不可见失效，显式清干净）。
+        if let Err(error) =
+            env.call_method(&self.view, "setKeepScreenOn", "(Z)V", &[JValue::Bool(0)])
+        {
+            log::warn!("erika.video(android): setKeepScreenOn(false) 失败: {error}");
         }
         detach(&self.shared);
         if let Some(wired) = &self.wired {
