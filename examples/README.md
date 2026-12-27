@@ -5,7 +5,7 @@
 | 目录 | 测什么 |
 | --- | --- |
 | `demo_props` | **纯 props 控制**（没有句柄）：`src` / `playing` / `volume` / `muted` / `rate` + `on_progress` / `on_ended` 读回 + `command` 做 seek |
-| `demo_handle` | **标准句柄控制**：`ErikaPlayer::new()` + 控制条 + 进度 / 事件 / 状态订阅 + `frame_counters()` 的 `上屏 / 解码 / 白渲` 读数 |
+| `demo_handle` | **标准句柄控制**：`ErikaPlayer::new()` + 控制条 + 进度 / 事件 / 状态订阅 + `frame_counters()` 的 `上屏 / 解码 / 白渲` 读数；带「全屏」切换按钮（测 Android 出图面重建） |
 | `demo_lifecycle` | **线程 / 引擎销毁 / 内存**：首页线程 + RSS + fd 快照（跟基线做差），一块无控制条的画面，反复进出看是否回落 |
 | `demo_danmaku` | **弹幕两条路**：Canvas 独立弹幕层（`danmaku_overlay`，60Hz）↔ 引擎合成，按钮实时切 |
 | `demo_common` | 四个共用的：进程快照、`bar/tap` 小控件、片源环境变量、`cargo run` 入口 |
@@ -76,4 +76,3 @@ bash scripts/prepare-android-deps.sh              # 生成共享 AAR + 检查四
 bash scripts/prepare-android-deps.sh verify       # 检查已构建的产物
 NSH_ERIKA_APP=examples/demo_handle bash scripts/prepare-android-deps.sh   # verify 只看一个 app
 ```
-
