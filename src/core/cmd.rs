@@ -185,5 +185,10 @@ pub(crate) enum CanvasCmd {
     },
     /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）——`detach_surface`，
     /// 之后不再出帧，但音频照常泵（`render_tick` 没有 surface 时是安全的：它只跳过绘制）。
-    DetachSurface,
+    ///
+    /// 带 `done` 时是同步屏障：引擎线程在 `detach_surface()` 完成后立刻唤醒调用方
+    /// （`surfaceDestroyed` 要用它在返回 Android 之前确认旧 `ANativeWindow` 已解绑）。
+    DetachSurface {
+        done: Option<std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    },
 }

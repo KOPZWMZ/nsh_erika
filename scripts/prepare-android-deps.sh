@@ -51,8 +51,48 @@ TOOLCHAIN_BIN="$PREBUILT/bin"
 # ABI（APK 的目录名）→ NDK sysroot 的 triple 目录名
 ABIS="arm64-v8a:aarch64-linux-android armeabi-v7a:arm-linux-androideabi x86:i686-linux-android x86_64:x86_64-linux-android"
 
+# erika 的 cargo git checkout 里没有 `third_party/dist/`（预编译依赖不进 git）。本地有
+# liberika 工作副本的 dist 就把它拷进 checkout —— `erika/build.rs` 默认去
+# `<checkout>/third_party/dist/<target>/lgpl/...` 找，这样 Android 构建不需要 ERIKA_*_DIR。
+sync_erika_dist() {
+    local cargo_home=${CARGO_HOME:-$HOME/.cargo}
+    local rev rev_short checkout="" dir target dst
+    local src=${NSH_ERIKA_DIST:-"$REPO/../liberika/third_party/dist"}
+    rev=$(awk '/^name = "erika"$/ { seen = 1 } seen && /^source = "git\+/ {
+        sub(/.*#/, ""); gsub(/"/, ""); print; exit }' "$REPO/Cargo.lock")
+    rev_short=${rev:0:7}
+    for dir in "$cargo_home"/git/checkouts/liberika-*/*; do
+        if [ -d "$dir" ] && [ "$(basename "$dir")" = "$rev_short" ]; then
+            checkout="$dir"
+            break
+        fi
+    done
+    if [ -z "$checkout" ]; then
+        say "警告：找不到 erika 的 cargo checkout（$cargo_home/git/checkouts/liberika-*/$rev_short）；跳过 Android 原生依赖同步"
+        return 0
+    fi
+    if [ ! -d "$src" ]; then
+        say "警告：没找到 liberika 的原生依赖 dist（$src）"
+        say "      Android 构建需要它；可在 liberika 里跑："
+        say "      cargo run -p xtask -- deps build --profile lgpl --target aarch64-linux-android"
+        say "      或设 NSH_ERIKA_DIST / ERIKA_*_DIR"
+        return 0
+    fi
+    mkdir -p "$checkout/third_party/dist"
+    for target in "$src"/*; do
+        [ -d "$target" ] || continue
+        dst="$checkout/third_party/dist/$(basename "$target")"
+        if [ -e "$dst" ]; then
+            continue
+        fi
+        cp -a "$target" "$dst"
+        say "Android 原生依赖 $(basename "$target") → $dst"
+    done
+}
+
 prepare() {
     say "NDK  $NDK"
+    sync_erika_dist
 
     local pairs="" abi triple src
     for pair in $ABIS; do

@@ -1,6 +1,7 @@
-//! 出帧:节拍在引擎里,门禁看"有没有人接"。
+//! 出帧:显示端敲门,内容帧序号决定,门禁看"有没有人接"。
 //!
-//! 三个平台**同一条路**:`schedule.frame_due()` 到点 → 过门禁 → 渲一帧 → 发布进帧槽。
+//! 三个平台**同一条路**:宿主每显示帧敲 `DisplayTick` → `content_due()` 判到点 → 过门禁
+//! → 渲一帧 → 发布进帧槽。
 //! 分平台的只有两件事:
 //!
 //! | | 怎么导出这一帧 | 门禁 |
@@ -23,6 +24,8 @@
 //!
 //! 失败时把文案写进状态（`ErikaStatus::error`）并**之后不再尝试**（`video_unavailable`），
 //! 上一张继续显示。**要不要换别的播放实现由调用者决定** —— 这个库只负责上报。
+//! Android 的窗口挂载失败是例外（转屏 / 窗口重建期间是瞬时错误）：只警告，
+//! 不锁死出帧路径，等下一次 `surfaceCreated` / `surfaceChanged` 重试。
 #[cfg(target_os = "android")]
 use actor_lite::ActorContext;
 
@@ -44,29 +47,36 @@ impl ErikaEngine {
                 scale,
             } => {
                 match self.attach_android_surface(window, size, scale) {
-                    // 第一次挂上就出一帧：不要等 `schedule.frame_due()`（最坏 42ms 黑屏）。
+                    // 第一次挂上就出一帧：不要等下一个 `DisplayTick`（最坏一帧黑屏）。
                     Ok(()) => {
+                        self.video_unavailable = false;
                         if let Some(reason) = self.pump_frame() {
                             self.fail(ctx, reason);
                         }
                     }
-                    // 挂不上 = 本机没有出帧路径（和 Windows 的 `ensure_win_surface` 同级）。
+                    // 转屏 / 窗口重建期间旧窗口可能瞬时失效：不 latch `video_unavailable`，
+                    // 记一行日志等下一次 Surface 重建。
                     Err(reason) => {
-                        if let Some(message) = self.latch_video_unavailable(reason) {
-                            self.fail(ctx, message);
-                        }
+                        log::warn!(
+                            "nsh-erika: Android 出图面挂载失败（等待下一次 Surface 重建）: {reason}"
+                        );
                     }
                 }
                 true
             }
-            CanvasCmd::DetachSurface => {
+            CanvasCmd::DetachSurface { done } => {
                 self.detach_android_surface();
+                if let Some(barrier) = done {
+                    let (lock, cvar) = &*barrier;
+                    *lock.lock().unwrap_or_else(|poison| poison.into_inner()) = true;
+                    cvar.notify_all();
+                }
                 false
             }
         }
     }
 
-    /// 出帧一次（由 `run` 的帧节拍调用）。
+    /// 出帧一次（由 `run` 在 `DisplayTick` 且 `content_due()` 为真时调用）。
     ///
     /// # 这是一台「相位伺服」，不是「等待」
     ///
@@ -212,21 +222,35 @@ impl ErikaEngine {
         let height = size.1.max(1);
         let addr = window.addr();
         let same = self.attached_window == Some(addr);
-        let result = if same && self.surface_metrics.is_some() {
-            self.presenter.resize_surface(width, height, scale)
-        } else {
+        let make_handle = || {
             // `raw_display` 传 0：Android 用内置的 `AndroidDisplayHandle`（见上游
             // `renderer/wgpu.rs` 的 `WgpuSurfaceKind::AndroidNativeWindow` 分支）。
-            let handle = erika::WgpuSurfaceHandle::new(
+            erika::WgpuSurfaceHandle::new(
                 erika::WgpuSurfaceKind::AndroidNativeWindow,
                 window.raw() as u64,
                 0,
                 width,
                 height,
                 scale,
-            );
+            )
+        };
+        let result = if same && self.surface_metrics.is_some() {
+            match self.presenter.resize_surface(width, height, scale) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    log::warn!(
+                        "erika.video: Android resize_surface 失败，摘掉旧出图面后重新挂载: {error}"
+                    );
+                    // 先 detach：liberika 的恢复通道会清掉留存的旧 surface handle，
+                    // 重建时就不会再走「restore_surface」把同一块窗口挂第二遍。
+                    let _ = self.presenter.detach_surface();
+                    self.presenter
+                        .attach_surface(erika::PlatformSurface::Wgpu(make_handle()))
+                }
+            }
+        } else {
             self.presenter
-                .attach_surface(erika::PlatformSurface::Wgpu(handle))
+                .attach_surface(erika::PlatformSurface::Wgpu(make_handle()))
         };
         // 移交的那份引用到此为止（成功失败都要还）。
         drop(window);
@@ -234,6 +258,10 @@ impl ErikaEngine {
             Ok(()) => {
                 self.attached_window = Some(addr);
                 self.surface_metrics = Some((width, height, scale));
+                // 出图面就绪 → 这一格重新算：`content_due()` 的序号在"不能出帧"时被吃掉过
+                // （`pump_frame` 的 `!can_show` 分支只泵音频、不渲），不重置就要等媒体时间
+                // 跨过下一个内容帧边界 —— 而拿到第一帧之前媒体时间是**钉住**的。
+                self.content_index = None;
                 log::info!(
                     "erika.video: Android 出图面 {width}x{height} scale={scale}（{}）",
                     if same { "resize" } else { "attach" }
@@ -255,11 +283,10 @@ impl ErikaEngine {
     /// `render_tick`（上游在没有 surface 时只跳过绘制，音频和时钟照走）。
     #[cfg(target_os = "android")]
     fn detach_android_surface(&mut self) {
-        if self.attached_window.is_none() {
-            return;
-        }
+        let had_local = self.attached_window.is_some() || self.surface_metrics.is_some();
         match self.presenter.detach_surface() {
-            Ok(()) => log::info!("erika.video: Android 出图面已摘"),
+            Ok(()) if had_local => log::info!("erika.video: Android 出图面已摘"),
+            Ok(()) => {}
             Err(e) => log::warn!("erika.video: Android detach_surface 失败: {e}"),
         }
         self.attached_window = None;

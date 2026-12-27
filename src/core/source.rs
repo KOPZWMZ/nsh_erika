@@ -565,13 +565,40 @@ impl ViewSource {
     fn wake(&self) {
         let _ = self.engine.send_cmd(ErikaCmd::DisplayTick);
     }
-    /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）。
+    /// Android：窗口没了（换源等非阻塞场景）。
     #[cfg(target_os = "android")]
     pub(crate) fn detach_surface(&self) {
         use crate::core::cmd::CanvasCmd;
         let _ = self
             .engine
-            .send_cmd(ErikaCmd::Canvas(CanvasCmd::DetachSurface));
+            .send_cmd(ErikaCmd::Canvas(CanvasCmd::DetachSurface { done: None }));
+    }
+
+    /// Android：`surfaceDestroyed` / 控件销毁用的**同步**解绑。
+    ///
+    /// Android 要求 `surfaceDestroyed` 返回前停止对这块 `ANativeWindow` 的一切 GPU 访问，
+    /// 否则系统会立刻销毁底层 BufferQueue，引擎线程在旧窗口上就会撞
+    /// `Surface::configure: Invalid surface` / `ERROR_NATIVE_WINDOW_IN_USE_KHR`。
+    ///
+    /// 命令队列是保序的：屏障返回 = 之前排队的 `AttachSurface` 和在途 `render_tick`
+    /// 都已退出、`detach_surface()` 也已跑完。
+    #[cfg(target_os = "android")]
+    pub(crate) fn detach_surface_sync(&self, timeout: std::time::Duration) {
+        use crate::core::cmd::CanvasCmd;
+        use std::sync::{Arc, Condvar, Mutex};
+        let barrier = Arc::new((Mutex::new(false), Condvar::new()));
+        if self
+            .engine
+            .send_cmd(ErikaCmd::Canvas(CanvasCmd::DetachSurface {
+                done: Some(Arc::clone(&barrier)),
+            }))
+            .is_err()
+        {
+            return;
+        }
+        let (lock, cvar) = &*barrier;
+        let guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _ = cvar.wait_timeout_while(guard, timeout, |finished| !*finished);
     }
 
     /// 现在有没有画面可画（**零成本、非阻塞**）。

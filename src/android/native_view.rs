@@ -387,7 +387,7 @@ impl NativeComponent for ErikaView {
         {
             log::warn!("erika.video(android): setKeepScreenOn(false) 失败: {error}");
         }
-        detach(&self.shared);
+        detach_sync(&self.shared);
         if let Some(wired) = &self.wired {
             match wired.kind {
                 // 卸载 listener：传 null 就是"不再收听"。
@@ -514,7 +514,7 @@ fn on_view(
         }
         (SurfaceKind::Texture, "onSurfaceTextureDestroyed") => {
             log::info!("erika.video(android): onSurfaceTextureDestroyed");
-            detach(shared);
+            detach_sync(shared);
             let mut state = lock(shared);
             state.window = None; // Drop → ANativeWindow_release
             state.size = (0, 0);
@@ -557,7 +557,7 @@ fn on_view(
         }
         (SurfaceKind::Surface, "surfaceDestroyed") => {
             log::info!("erika.video(android): surfaceDestroyed");
-            detach(shared);
+            detach_sync(shared);
             let mut shared = lock(shared);
             shared.window = None; // Drop → ANativeWindow_release
             shared.size = (0, 0);
@@ -582,7 +582,7 @@ fn attach_texture(
         log::info!("erika.video(android): 跳过 0 尺寸的 texture surface，等 sizeChanged"); // TEMP(log)
         return;
     }
-    detach(shared);
+    detach_sync(shared);
     let surface = match env.new_object(
         "android/view/Surface",
         "(Landroid/graphics/SurfaceTexture;)V",
@@ -661,18 +661,21 @@ fn sync(shared: &Arc<Mutex<Shared>>) {
     source.attach_surface(copy, (width, height), scale);
 }
 
-/// 把窗口从引擎上摘下来（`surfaceDestroyed` / 卸载 / 换绑）。幂等。
-fn detach(shared: &Arc<Mutex<Shared>>) {
-    let mut state = lock(shared);
-    if state.attached.take().is_none() {
-        return;
-    }
-    let source = state.source.clone();
-    drop(state);
+/// 把窗口从引擎上**同步**摘下来（`surfaceDestroyed` / 控件销毁）。幂等。
+///
+/// 即使 `attached` 已经为空，只要 `source` 还在就仍要发一次同步屏障：引擎命令队列保序，
+/// 屏障返回说明此前排队的 `AttachSurface` 和在途 `render_tick` 都已退出、旧
+/// `ANativeWindow` 可以安全交给系统回收。
+fn detach_sync(shared: &Arc<Mutex<Shared>>) {
+    let source = {
+        let mut state = lock(shared);
+        state.attached = None;
+        state.source.clone()
+    };
     if let Some(source) = source {
-        source.detach_surface();
+        source.detach_surface_sync(std::time::Duration::from_millis(500));
     }
-    log::info!("erika.video(android): detach");
+    log::info!("erika.video(android): detach_sync");
 }
 
 /// `Object[]` 里的 `Integer` 拆箱。

@@ -4,7 +4,9 @@
 #   补丁版 libass 0.17.5 —— `erika/build.rs` 断言 `ERIKA_LIBASS_DIR`（或默认 dist 路径）下
 #   存在 `lib/libass.a`，因为系统 libass 缺"有序内存字体回退"那个补丁。由 liberika 仓里的
 #   `scripts/build_linux_libass.sh` 生成（meson/ninja/patch）。
-#   顺带把 `.cargo/config.toml`（也不进 git）写出来，只放 `ERIKA_LIBASS_DIR`。
+#   产物同时放进 erika checkout 的默认 Linux dist 路径，**不必**在共享的
+#   `.cargo/config.toml` 里设 `ERIKA_LIBASS_DIR`（那是全局 env，不区分 target，会让
+#   Android 构建拿到 Linux 的 libass 而编不过）。
 #
 # 打补丁的 `wgpu-hal` 有**两份**，原因见 `.cargo/config.toml` 里的长注释：
 #   - `Cargo.toml` 的 `[patch.crates-io]`（git 指向同一个 tag）：给 `cargo` / `cargo run` /
@@ -36,7 +38,6 @@ done
 
 vendor="$root/.vendor"
 stamp="$vendor/erika-deps.stamp"
-cfg="$root/.cargo/config.toml"
 
 say() { printf '==> %s\n' "$*"; }
 die() {
@@ -105,40 +106,27 @@ fi
 [ -n "$checkout" ] || die "在 $cargo_home/git/checkouts/liberika-*/ 下找不到 erika（$erika_ref）的 checkout"
 say "checkout: $checkout"
 
-# ── 2. .cargo/config.toml（不进 git）─────────────────────────────────────
-want_cfg='# 由 scripts/prepare-linux-deps.sh 生成：本机构建前置，不进 git。
-[env]
-ERIKA_LIBASS_DIR = { value = ".vendor/libass", relative = true }'
-if [ ! -f "$cfg" ]; then
-  say "写 .cargo/config.toml"
-  mkdir -p "$root/.cargo"
-  printf '%s\n' "$want_cfg" >"$cfg"
-elif ! grep -qF 'ERIKA_LIBASS_DIR' "$cfg"; then
-  # 已有配置（比如本机的 Android 工具链 / 本地 liberika 的 paths 覆盖）不覆盖，
-  # 只把 ERIKA_LIBASS_DIR 补进已有的 [env]（没有就新开一节）。
-  say "在已有的 .cargo/config.toml 里补 ERIKA_LIBASS_DIR"
-  awk '
-    { print }
-    !done && $0 == "[env]" {
-      print "ERIKA_LIBASS_DIR = { value = \".vendor/libass\", relative = true }"
-      done = 1
-    }
-    END {
-      if (!done) {
-        print ""
-        print "[env]"
-        print "ERIKA_LIBASS_DIR = { value = \".vendor/libass\", relative = true }"
-      }
-    }
-  ' "$cfg" >"$cfg.new"
-  mv "$cfg.new" "$cfg"
-fi
+# ── 2. 把 .vendor/libass 装到 erika checkout 的默认 Linux 路径 ────────────────
+# `erika/build.rs` 在没设 ERIKA_LIBASS_DIR 时会去
+# `<checkout>/third_party/dist/x86_64-unknown-linux-gnu/system/libass` 找；放在那里
+# 就完全不需要全局 env（也就不会污染 Android 的构建）。
+linux_dist="$checkout/third_party/dist/x86_64-unknown-linux-gnu/system/libass"
+install_linux_libass() {
+  if ! { mkdir -p "$(dirname "$linux_dist")" && rm -rf "$linux_dist" &&
+    cp -a "$vendor/libass" "$linux_dist"; } 2>/dev/null; then
+    say "警告：写不进 $linux_dist；Linux 构建请只在那条命令前加环境变量："
+    say "      ERIKA_LIBASS_DIR=\"$vendor/libass\" cargo check --all-targets"
+    return 0
+  fi
+  say "安装补丁版 libass → $linux_dist（erika 默认路径，无需 ERIKA_LIBASS_DIR）"
+}
 
 # ── 3. 幂等判据：erika ref 名 + libass 补丁集 hash ────────────────────────────────
 patch_hash=$(cat "$checkout"/third_party/patches/libass-*/*.patch | sha256sum | cut -d' ' -f1)
 want="$erika_name $patch_hash"
 if [ "$force" -eq 0 ] && [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$want" ] &&
   [ -f "$vendor/libass/lib/libass.a" ] && [ -f "$vendor/wgpu-hal/Cargo.toml" ]; then
+  install_linux_libass
   say "已是最新（$want），跳过；要重建加 --force"
   exit 0
 fi
@@ -178,6 +166,7 @@ rm -rf "$vendor/libass.new"
 cp -a "$dist" "$vendor/libass.new"
 rm -rf "$vendor/libass"
 mv "$vendor/libass.new" "$vendor/libass"
+install_linux_libass
 
 # ── 6. 收尾 ───────────────────────────────────────────────────────────────
 printf '%s\n' "$want" >"$stamp"
