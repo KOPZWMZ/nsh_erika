@@ -3,6 +3,14 @@
     "name": "demo_handle",
     "rust": ".",
     "root": "App",
+    "capabilities": {
+        "process": {
+            "env": [
+                "TEST_VIDEO",
+                "TEST_DANMAKU"
+            ]
+        }
+    },
     "android": {
         "libraries": [
             "../../.vendor/libcxx-shared.aar"
