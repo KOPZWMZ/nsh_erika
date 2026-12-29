@@ -14,6 +14,7 @@ use super::ErikaEngine;
 use crate::core::cmd::PlaybackCmd;
 use crate::core::engine::video_info_of;
 use crate::core::schedule::AUDIO;
+use crate::state::ErikaProgress;
 
 impl ErikaEngine {
     /// 生命周期 / 传输命令的总入口。
@@ -30,10 +31,6 @@ impl ErikaEngine {
     }
 
     fn open(&mut self, req: MediaRequest, ctx: &ActorContext<Self>) {
-        // 这一次到底是"首次打开"还是"换片"？只有换片才清弹幕轨（见下面）。
-        // 必须在 `presenter.open` 之前取：它一执行媒体就换了。
-        let had_media = self.presenter.player().has_open_media();
-
         // 作废当前帧（`FrameSlot::clear` 会把代号 +1，控件据此知道"没有画面了"）。
         // 先让 UI 看到"打开中"，再去做阻塞的活。
         self.frames.clear();
@@ -42,24 +39,13 @@ impl ErikaEngine {
         // 换片不会让它变好；清了只会让它再失败一次。
         self.error = None;
         self.source_interval = None;
-        self.publish(ctx);
-
+        ctx.update_state(self.current_status());
+        ctx.update_progress(ErikaProgress {
+            position: req.start_position.unwrap_or_else(|| Duration::ZERO),
+            duration: None,
+        });
         match self.presenter.open(req) {
             Ok(()) => {
-                // **换片**自动清空弹幕轨（2026-11-07 拍板）：轨道只是一串 `pts → 文本`，
-                // 和媒体不绑定 —— 换片不清就会串到新片上（旧片的弹幕飘在新画面上）。
-                //
-                // 但**首次打开不清**：那时还没有"旧片"，而在 `open` 之前挂弹幕是合法用法
-                // （命令队列保序，先 `add_track` 再 `open` 是自然写法；库自己的 demo 就这么写）。
-                // 清掉的话用户会看到"弹幕没了" —— 踩过一次。
-                //
-                // 另外 `clear_danmaku` 只清轨道/时间轴/计划，**不动全局偏移**
-                // （那是"用户偏好"，换片之后照样该保留）；单轨偏移随轨道一起没了。
-                // open 失败时也不清：旧片可能还在放，清了等于把它正在显示的弹幕删掉。
-                if had_media {
-                    self.presenter.clear_danmaku();
-                }
-
                 // 视频尺寸：`open` 是同步 probe，这时轨道已经有了。写给控件算内接矩形 ——
                 // 漏了这一步 `export_size` 会退回整块画布（5 倍像素）。
                 // （`publish` 里还有一层兜底：尺寸仍是"不知道"时会再查一次。）
