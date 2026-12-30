@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use super::ErikaEngine;
 use crate::core::cmd::DanmakuCmd;
+use crate::core::listener::ErikaEvent;
 
 impl ErikaEngine {
     /// 弹幕命令的总入口。
@@ -29,7 +30,10 @@ impl ErikaEngine {
                 self.danmaku_last_prepared = None;
                 self.publish_danmaku_state();
             }
-            DanmakuCmd::AddTrack { uri, name } => self.add_danmaku_track(uri, name, ctx),
+            DanmakuCmd::AddTrack { uri, name } => self.add_danmaku_track_uri(uri, name, ctx),
+            DanmakuCmd::AddTrackText { text, name } => {
+                self.add_danmaku_track_text(text, name, ctx, DanmakuTrackSource::Json);
+            }
             DanmakuCmd::UpdateConfig(f) => {
                 // 读改写：UI 不用持有整份 config，也就不会把别的字段冲掉
                 let mut config = self.presenter.danmaku_config().cloned().unwrap_or_default();
@@ -103,26 +107,50 @@ impl ErikaEngine {
             self.danmaku.publish_prepared(window.map(Arc::new));
         }
     }
-
-    fn add_danmaku_track(&mut self, uri: String, name: String, ctx: &ActorContext<Self>) {
-        let parsed = erika::source::read_uri_to_end(&uri)
+    fn add_danmaku_track_uri(&mut self, uri: String, name: String, ctx: &ActorContext<Self>) {
+        let text = erika::source::read_uri_to_end(&uri)
             .map_err(|error| format!("读取弹幕源失败: {error}"))
             .and_then(|bytes| {
                 String::from_utf8(bytes).map_err(|error| format!("弹幕源不是 UTF-8: {error}"))
             })
-            .and_then(|text| {
-                let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-                DanmakuTimeline::parse_auto(text).map_err(|error| format!("弹幕解析失败: {error}"))
-            });
-        match parsed {
-            Ok(timeline) => {
+            .map(|text| text.strip_prefix('\u{feff}').unwrap_or(&text).to_string());
+        match text {
+            Ok(text) => {
                 let source = if uri.starts_with("http://") || uri.starts_with("https://") {
                     DanmakuTrackSource::Remote(uri.clone())
                 } else {
                     DanmakuTrackSource::File(std::path::PathBuf::from(&uri))
                 };
-                // 新轨道的 id 拿不到(命令是单向的)—— UI 从 `danmaku().tracks` 看到它出现。
-                self.presenter.add_danmaku_track(timeline, name, source, 0);
+                self.add_danmaku_track_text(text, name, ctx, source);
+            }
+            Err(error) => {
+                self.fail(ctx, error);
+            }
+        }
+    }
+
+    fn add_danmaku_track_text(
+        &mut self,
+        text: String,
+        name: String,
+        ctx: &ActorContext<Self>,
+        source: DanmakuTrackSource,
+    ) {
+        let parsed =
+            DanmakuTimeline::parse_auto(&text).map_err(|error| format!("弹幕解析失败: {error}"));
+        match parsed {
+            Ok(timeline) => {
+                // id 是 add_danmaku_track 的返回值 —— 顺手把整项(`id` / `name` / `source` /
+                // `item_count`)当事件发出去,UI 不用再去快照里 diff 认领。
+                let track_id = self.presenter.add_danmaku_track(timeline, name, source, 0);
+                if let Some(info) = self
+                    .presenter
+                    .danmaku_tracks()
+                    .into_iter()
+                    .find(|track| track.id == track_id)
+                {
+                    ctx.send_event(ErikaEvent::DanmakuTrackAdded(info));
+                }
             }
             Err(error) => {
                 self.fail(ctx, error);

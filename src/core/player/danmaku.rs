@@ -144,6 +144,18 @@ impl ErikaDanmaku {
             name: name.into(),
         });
     }
+    /// 加一条弹幕轨,**内容直接给**(JSON / JSONL / B 站 XML 文本),不读文件、不走 URL。
+    ///
+    /// 和 [`add_track`](Self::add_track) 一样是**追加**;解析在引擎线程上做
+    /// (`DanmakuTimeline::parse_auto`),失败写进 `status().error`。
+    /// 成功时 `ErikaEvent::DanmakuTrackAdded` 会带着新轨道的 [`DanmakuTrackInfo`]
+    /// (`id` 就是之后 `set_track_offset` / `set_track_enabled` / `remove_track` 的句柄)。
+    pub fn add_track_text(&self, text: impl Into<String>, name: impl Into<String>) {
+        self.send(DanmakuCmd::AddTrackText {
+            text: text.into(),
+            name: name.into(),
+        });
+    }
     // ───────────── 弹幕 ─────────────
     //
     // `Player` 完全不知道弹幕:设置 / 轨道 / 加载全在 presenter 上,而且都是 `&mut self`。

@@ -17,7 +17,7 @@
 //!
 //! | 来源 | 出口 | 内容 |
 //! |---|---|---|
-//! | `subscribe_events()` | broadcast | 状态 / 播完 / 缓冲 / 轨道 / 选轨 / 错误 |
+//! | `subscribe_events()` | broadcast | 状态 / 播完 / 缓冲 / 轨道 / 选轨 / 弹幕轨 / 错误 |
 //! | `subscribe_progress()` | watch（10Hz） | 位置 + 时长 |
 //!
 //! 两条通道合流成一个事件流，**跨通道的先后不承诺**（比如最后一条 `Progress` 和 `Ended`
@@ -36,6 +36,7 @@ use crate::ErikaPlayer;
 use crate::core::source::FrameCounters;
 use crate::events::ErikaEvent;
 use crate::state::ErikaProgress;
+use erika::danmaku::DanmakuTrackInfo;
 use erika::{PlayerState, TrackInfo, TrackKind, TrackSelection};
 
 /// 播放状态（和上游 `PlayerState` 一一对应）。
@@ -126,6 +127,39 @@ impl From<TrackInfo> for VideoTrack {
             codec: track.codec.map(SharedString::from),
             selected: track.selected,
             can_remove: track.can_remove,
+        }
+    }
+}
+
+/// 一条弹幕轨：`status().danmaku.tracks` 的投影。
+///
+/// 和 [`VideoTrack`] 同理 —— `DanmakuTrackInfo` 是上游类型，孤儿规则补不了 `JsValue`。
+/// 句柄路线读 `danmaku().state().tracks`，props 路线只有 [`VideoEvent::DanmakuTrackAdded`]。
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct VideoDanmakuTrack {
+    /// 轨道号（`set_track_offset` / `set_track_enabled` / `remove_track` 的句柄）。
+    pub id: u64,
+    /// 名字（`add_track` / `add_track_text` 传的那个）。
+    pub name: SharedString,
+    /// 来源（文件路径 / URL / `json`）。
+    pub source: SharedString,
+    /// 这条轨开没开。
+    pub enabled: bool,
+    /// 单轨偏移（微秒，正 = 晚出）。
+    pub offset_micros: i64,
+    /// **实际解析出来**的条数（不是喂进去的原始条数）。
+    pub item_count: usize,
+}
+
+impl From<DanmakuTrackInfo> for VideoDanmakuTrack {
+    fn from(track: DanmakuTrackInfo) -> Self {
+        Self {
+            id: track.id,
+            name: track.name.into(),
+            source: track.source.into(),
+            enabled: track.enabled,
+            offset_micros: track.offset_micros,
+            item_count: track.item_count,
         }
     }
 }
@@ -221,6 +255,11 @@ pub enum VideoEvent {
     TracksChange(Vec<VideoTrack>),
     /// 当前选中的轨道变了。
     SelectionChange(SelectedTracks),
+    /// 弹幕轨加成功了一条（**带整条轨道**：props 路线没有句柄可查，不带就永远读不到）。
+    ///
+    /// 和 `subscribe_events` 的 `ErikaEvent::DanmakuTrackAdded` 同一份数据
+    /// （`id` 是后续 `set_track_offset` / `remove_track` 那批的句柄）。
+    DanmakuTrackAdded(VideoDanmakuTrack),
     /// 出错了（全文；和 `status.error` 是同一份文案）。
     Error(SharedString),
     /// 帧计数器快照：**每秒一次**（跟着 10Hz 的进度节拍，每 10 条进度带一份）。
@@ -248,10 +287,14 @@ pub(crate) fn wire(player: &ErikaPlayer, cx: Scope<VideoEvent>) {
                     player.tracks().selection().into(),
                 ));
             }
+            // 弹幕轨也补发一遍：事件只报"订阅之后"的变化，挂载前已经加好的那条不然永远看不到
+            for track in player.danmaku().state().tracks {
+                cx.emit(VideoEvent::DanmakuTrackAdded(track.into()));
+            }
         });
     }
 
-    // ② 离散事实：状态 / 播完 / 缓冲 / 轨道 / 选轨 / 错误。
+    // ② 离散事实：状态 / 播完 / 缓冲 / 轨道 / 选轨 / 弹幕轨 / 错误。
     let mut events = player.subscribe_events();
     {
         let player = player.clone();
@@ -268,6 +311,9 @@ pub(crate) fn wire(player: &ErikaPlayer, cx: Scope<VideoEvent>) {
                     }
                     ErikaEvent::TrackSelectionChanged(selection) => {
                         cx.emit(VideoEvent::SelectionChange(selection.into()))
+                    }
+                    ErikaEvent::DanmakuTrackAdded(track) => {
+                        cx.emit(VideoEvent::DanmakuTrackAdded(track.into()))
                     }
                     ErikaEvent::Error(message) => cx.emit(VideoEvent::Error(message.into())),
                     // 落后只意味着"可能漏了一条离散事实"，重读直读值即可；

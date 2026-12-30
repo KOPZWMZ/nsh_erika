@@ -45,6 +45,7 @@
 
 use crate::core::player::{ErikaProgress, ErikaStatus};
 use actor_lite::broadcast::error::{RecvError, TryRecvError};
+use erika::danmaku::DanmakuTrackInfo;
 use erika::{PlayerState, TrackSelection};
 
 /// 引擎转发的**上游离散事件**。
@@ -52,8 +53,8 @@ use erika::{PlayerState, TrackSelection};
 /// 规则只有三条:
 ///
 /// 1. **只转离散、低频的**:白名单是 `StateChanged` / `Ended` / `BufferingChanged` /
-///    `TracksChanged` / `TrackSelectionChanged` / `Error`。`PositionChanged` 每 2ms 一条,
-///    是采样量不是事实,永远不进这条流(位置走进度通道)。
+///    `TracksChanged` / `TrackSelectionChanged` / `DanmakuTrackAdded` / `Error`。
+///    `PositionChanged` 每 2ms 一条,是采样量不是事实,永远不进这条流(位置走进度通道)。
 /// 2. **payload 能不带就不带**:只有消费者猜不出来的才带(`PlayerState` / `bool` /
 ///    `TrackSelection`)。`TracksChanged` 故意不带 `Vec<TrackInfo>` —— 广播会把大包复制给
 ///    每个订阅者,而且那些类型一导出就跟着上游版本跑。要列表就调 `player.tracks()`。
@@ -90,6 +91,15 @@ pub enum ErikaEvent {
     TracksChanged,
     /// 当前选中的轨道变了(`select_audio` / `select_subtitle` 生效之后)。
     TrackSelectionChanged(TrackSelection),
+    /// **弹幕轨加成功了一条**(解析完、挂上之后发)。
+    ///
+    /// payload 就是 `status().danmaku.tracks` 里的那一项 —— 和状态通道同一个形状:
+    /// `id` 是之后 `set_track_offset` / `set_track_enabled` / `remove_track` 的句柄,
+    /// `item_count` 是 erika **实际解析出来**的条数(不是喂进去的原始条数)。
+    ///
+    /// 为什么不靠 `status().danmaku.tracks` 认领:那条是 watch(最新值),要自己 diff
+    /// "哪条是新的";而"加成功了一条"是发生一次的事实,走这条 broadcast 正好。
+    DanmakuTrackAdded(DanmakuTrackInfo),
     /// 出错了。全文在 [`ErikaStatus::error`](crate::state::ErikaStatus) 里也有 ——
     /// 事件是"必须被看见一次",状态是"现在坏着、为什么"。
     Error(String),

@@ -254,8 +254,8 @@ pub mod state {
 pub mod simple {
     pub use crate::component::command::{CommandRequest, VideoCommand};
     pub use crate::component::events::{
-        SelectedTracks, VideoEvent, VideoFrames, VideoProgress, VideoState, VideoTrack,
-        VideoTrackKind,
+        SelectedTracks, VideoDanmakuTrack, VideoEvent, VideoFrames, VideoProgress, VideoState,
+        VideoTrack, VideoTrackKind,
     };
     pub use crate::component::media::MediaSource;
 }
