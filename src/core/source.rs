@@ -158,22 +158,19 @@ impl CanvasAspect {
 /// 不走 actor 的 State/Progress：那两条是 `watch`（通知所有观察者"变了"），而帧是
 /// **取货** —— 消费者每帧来拉，不需要"状态广播"。
 ///
-/// 但"有货了"这**一件事**要通知：[`FrameSlot::waker`]。Linux 上没人注册（GTK frame clock
-/// 每帧自己来取）;Windows 上控件注册 `ComponentContext::redraw()`,于是发布一帧就重绘一帧
-/// —— 没有它,`draw` 是按需调用的,画面就只能等下一次交互才更新。
+/// 宿主每帧自己来取（Linux GTK frame clock / Windows 控件的 vsync ticker）：
+/// 引擎发布只写槽，不负责叫醒宿主。
 pub(crate) struct FrameSlot {
     // 载荷是平台无关的 `FrameImage`：Linux 装 dma-buf，其它平台的变体等各自接上。
     texture: Mutex<Option<Arc<FrameImage>>>,
     /// 每写一次 +1。渲染层靠它跳过"同一帧的重复建纹理"。
     generation: AtomicU64,
     painted: AtomicU64,
-    /// 有新帧时叫醒宿主（Windows 的控件在这里注册 `ComponentContext::redraw`）。
+    /// Windows：有没有控件接货（`can_show` 的门禁）。
     ///
-    /// Linux 不需要：GTK frame clock 每帧自己敲门，控件按 tick 拉就行。
-    /// Windows 的 `draw` 是**按需重绘**的，没有 frame clock —— 控件自己续帧只能二选一：
-    /// 空转（实测把整窗重绘推到 4400/s）或者断链。所以"发布了新帧"必须由**发布方**推给宿主。
+    /// 控件在自己的 vsync ticker 里发现 generation 变了再请求宿主重绘；引擎发布不再叫醒宿主。
     #[cfg(target_os = "windows")]
-    waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    host_attached: AtomicBool,
     /// 视频原始尺寸 `(w << 32) | h`；0 = 还不知道。引擎写、控件每帧读。
     ///
     /// 放这里而不是 `ErikaStatus`：它是**帧的元信息**，控件每帧都要，而状态通道的语义是
@@ -250,7 +247,7 @@ impl FrameSlot {
             generation: AtomicU64::new(0),
             painted: AtomicU64::new(0),
             #[cfg(target_os = "windows")]
-            waker: Mutex::new(None),
+            host_attached: AtomicBool::new(false),
             video_size: AtomicU64::new(0),
             decoded: AtomicU64::new(0),
             rendered: AtomicU64::new(0),
@@ -299,8 +296,6 @@ impl FrameSlot {
             *g = Some(frame);
             self.generation.fetch_add(1, Ordering::Release);
         }
-        #[cfg(target_os = "windows")]
-        self.wake_host();
     }
 
     /// 两侧都能调：open / stop 时作废当前帧
@@ -310,41 +305,22 @@ impl FrameSlot {
             *g = None;
             self.generation.fetch_add(1, Ordering::Release);
         }
-        // 画面被作废了（open / stop）：也认宿主重绘一次，把上一张撤掉。
-        #[cfg(target_os = "windows")]
-        self.wake_host();
     }
 
-    /// 注册"有新帧时叫醒宿主"的回调（只有 Windows 的控件注册；Linux 走 GTK frame clock）。
+    /// Windows：控件接货 / 卸载。
     #[cfg(target_os = "windows")]
-    pub(crate) fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
-        *self.waker.lock().unwrap_or_else(|p| p.into_inner()) = Some(waker);
+    pub(crate) fn set_host_attached(&self, attached: bool) {
+        self.host_attached.store(attached, Ordering::Release);
     }
     #[cfg(target_os = "windows")]
-    pub(crate) fn has_waker(&self) -> bool {
-        self.waker
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_some()
+    pub(crate) fn has_host(&self) -> bool {
+        self.host_attached.load(Ordering::Acquire)
     }
 
-    /// 摘掉叫醒回调（控件卸载时）。不摘的话回调会一直攥着宿主的 `ComponentContext`，
-    /// 而播放句柄可能比视图活得久。
+    /// Windows：帧代号（控件 vsync ticker 用它判断有没有新帧 / 清过画面）。
     #[cfg(target_os = "windows")]
-    pub(crate) fn clear_waker(&self) {
-        *self.waker.lock().unwrap_or_else(|p| p.into_inner()) = None;
-    }
-
-    /// 叫醒宿主。**不在持锁时调**：回调会进宿主的 UI 线程，别和数据锁绞在一起。
-    ///
-    /// 这个方法**两平台都编译**：`publish` / `clear` 都会调它，没插头时是个空操作
-    /// （Linux 永远没插头 —— `set_waker` 那对方法是 Windows 专属的）。
-    #[cfg(target_os = "windows")]
-    fn wake_host(&self) {
-        let waker = self.waker.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        if let Some(waker) = waker {
-            waker();
-        }
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// 现在槽里有没有帧（零成本，不 clone）。
@@ -550,13 +526,12 @@ impl ViewSource {
         let _ = self.engine.send_cmd(ErikaCmd::VideoUnavailable(reason));
     }
 
-    /// 注册"有新帧时叫醒宿主"的回调。
+    /// Windows：告诉引擎"有控件接货 / 已经没有控件了"（`can_show` 的门禁）。
     ///
-    /// Windows 的控件在拿到 `source` 时注册（`ComponentContext` 是 `Send + Sync`，可以从
-    /// 引擎线程调 `redraw()`）；Linux 的控件不注册 —— 它有 GTK frame clock。
+    /// 控件由自己的 vsync ticker 发现新帧后请求重绘，引擎发布不再推给宿主。
     #[cfg(target_os = "windows")]
-    pub(crate) fn set_host_waker(&self, waker: std::sync::Arc<dyn Fn() + Send + Sync>) {
-        self.frames.set_waker(waker);
+    pub(crate) fn set_host_attached(&self, attached: bool) {
+        self.frames.set_host_attached(attached);
     }
 
     /// 告诉引擎"画布多大"：出帧尺寸（视频比例内接之后的**物理像素**）+ DPI 缩放。
@@ -575,10 +550,10 @@ impl ViewSource {
     pub(crate) fn canvas_export_size(&self) -> (u32, u32) {
         self.canvas.size().export
     }
-    /// 摘掉叫醒回调（控件卸载 / 换绑时）。
+    /// Windows：帧代号（vsync ticker 用它判断是否要请求重绘）。
     #[cfg(target_os = "windows")]
-    pub(crate) fn clear_host_waker(&self) {
-        self.frames.clear_waker();
+    pub(crate) fn frame_generation(&self) -> u64 {
+        self.frames.generation()
     }
 
     /// Android：把一块窗口交给引擎（erika 之后自己往上面画）。

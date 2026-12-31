@@ -13,7 +13,8 @@
 //!
 //! ```text
 //! 引擎线程（自驱，按 schedule 的帧节拍）：
-//!  render_tick → 发布 MISC_SHARED 快照 → FrameSlot::wake_host() → ctx.redraw()
+//!  render_tick → 发布 MISC_SHARED 快照（只写帧槽，不叫醒宿主）
+//! ticker 线程（每 vsync）：display_tick → 发现 generation 变化 → ctx.redraw()
 //!                                                                        ↓
 //! NSH 调 draw(dc, size)
 //!  ├ 从 dc 反查 NSH 的 D3D11 device（ID2D1Device2::GetDxgiDevice → GetParent）
@@ -53,10 +54,7 @@ use nsh_platform_windows::{
     },
 };
 use std::rc::Rc;
-use std::{
-    cell::{Cell, RefCell},
-    sync::Arc,
-};
+use std::cell::{Cell, RefCell};
 
 use std::time::Duration;
 
@@ -73,7 +71,7 @@ pub(crate) fn factory() -> ComponentFactory {
 /// 只认一个 prop：`source`（要显示的帧源号）。控件不自建引擎、也不控制播放。
 pub struct ErikaView {
     source: Option<ViewSource>,
-    /// 从任意线程请求重绘用；每出一帧要一次。
+    /// 绑定/换源以及 vsync ticker 请求重绘用。
     cx: ComponentContext,
     /// 当前贴着的纹理。设备/画面代号变了就整块重做（`draw` 拿的是 `&self`，所以要 RefCell）。
     cache: RefCell<Option<FrameCache>>,
@@ -90,14 +88,12 @@ pub struct ErikaView {
     ticker: Option<Ticker>,
 }
 
-/// vsync：每次等到下一帧（`DwmFlush`）后调一次 `ViewSource::display_tick()` 的线程。
+/// vsync：每次等到下一帧（`DwmFlush`）后：敲引擎的 `display_tick()`，再看帧槽的代号
+/// 有没有前进；前进了就 `redraw()` 请宿主去 `draw()` 取货（和 Linux GTK tick 回调
+/// "display_tick + frame_snapshot" 同一个模型）。
 ///
-/// 它**只负责敲门**，出不出帧由引擎的 `content_due()`（媒体时间 ÷ 内容格子）决定，
-/// 所以多余的门是免费的：一次 channel send + 一次整数比较。
-///
-/// 为什么需要它：Windows 上唯一的"帧时机"来自 NSH 的 `draw()`，而 `draw()` 又是
-/// 我们渲完帧之后通过 `wake_host` → `redraw()` 换来的 —— 没有外部节拍的话，
-/// "不渲 → 没人叫醒 → 不 draw → 没 tick" 会互相等死。
+/// 引擎发布不再叫醒宿主（`FrameSlot` 的 waker 已移除）：宿主每个 vsync 自己来发现新帧。
+/// 没有这个线程的话，Windows 的 `draw` 是按需调用的，没人会来拉帧。
 ///
 /// 不用固定 `sleep(16ms)`：它是 62.5Hz，会和 60Hz 显示器拍频；而且 Win32 定时器默认
 /// ~15.6ms 粒度，`sleep` 会随机多睡一拍。`DwmFlush` 直接等下一次合成帧（60Hz 就是
@@ -128,19 +124,25 @@ impl Ticker {
         }
     }
 
-    fn start(source: ViewSource) -> Self {
+    fn start(source: ViewSource, cx: ComponentContext) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&stop);
         let spawned = std::thread::Builder::new()
             .name("erika-video-tick".to_owned())
             .spawn(move || {
+                let mut last_generation = source.frame_generation();
                 while !flag.load(Ordering::Relaxed) {
                     if !source.is_alive() {
                         break;
                     }
-                    source.display_tick();
                     Self::wait_for_frame();
+                    source.display_tick();
+                    let generation = source.frame_generation();
+                    if generation != last_generation {
+                        last_generation = generation;
+                        cx.redraw();
+                    }
                 }
             });
         if let Err(error) = spawned {
@@ -180,10 +182,10 @@ impl ErikaView {
 
 impl Drop for ErikaView {
     fn drop(&mut self) {
-        // 控件卸载：先停软件 vsync，再摘"叫醒我"的回调（别让帧槽一直攥着宿主上下文）。
+        // 控件卸载：先停 vsync ticker，再告诉引擎没有控件接货了。
         self.ticker.take();
         if let Some(source) = self.source.take() {
-            source.clear_host_waker();
+            source.set_host_attached(false);
         }
     }
 }
@@ -252,12 +254,8 @@ impl NativeComponent for ErikaView {
         }
         drop(cache);
 
-        // 这里**不再自己续帧**。`draw` 是 NSH 按需调用的（Windows 上没有 frame clock），
-        // 从里面 `redraw()` 就是"自己叫自己"，实测把整窗重绘推到 4400 次/秒、引擎空转
-        // 4000+ tick/s；而不 `redraw()` 又会让链条断掉（暂停时连 seek 都刷不出来）。
-        //
-        // 正确分工：**谁产生新帧，谁叫醒宿主** —— 引擎发布时通过 `FrameSlot` 的 waker
-        // 调一次 `ComponentContext::redraw()`（见 `source.rs::FrameSlot::wake_host`）。
+        // 这里**不再自己续帧**。`draw` 是 NSH 按需调用的；新帧由控件的 vsync ticker
+        // 在下一个显示帧发现 generation 变化后 `redraw()` 触发（见 `Ticker::start`）。
     }
 
     /// 平台层唯一认识的 prop：`source`（要显示的帧源号）。
@@ -279,18 +277,17 @@ impl NativeComponent for ErikaView {
         match ViewSource::resolve(id) {
             Some(source) => {
                 if let Some(previous) = self.source.replace(source.clone()) {
-                    previous.clear_host_waker();
+                    previous.set_host_attached(false);
                 }
-                let cx = self.cx.clone();
-                source.set_host_waker(Arc::new(move || cx.redraw()));
+                source.set_host_attached(true);
                 // 换源 = 旧 ticker 停、新的起（它只持有 `ViewSource` 的句柄）。
-                self.ticker = Some(Ticker::start(source));
+                self.ticker = Some(Ticker::start(source, self.cx.clone()));
                 self.cx.redraw();
             }
             None => {
                 self.ticker = None; // 没有源就别再敲门了
                 if let Some(previous) = self.source.take() {
-                    previous.clear_host_waker();
+                    previous.set_host_attached(false);
                 }
                 log::warn!("erika.video: source={id} 找不到帧源（句柄已经被 drop 了？）");
             }

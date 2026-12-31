@@ -267,7 +267,7 @@ impl ErikaEngine {
     /// （见 `pump_frame` 的文档）。
     fn can_show(&self) -> bool {
         #[cfg(target_os = "windows")]
-        if !self.frames.has_waker() {
+        if !self.frames.has_host() {
             return false;
         }
         #[cfg(target_os = "android")]
