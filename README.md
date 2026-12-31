@@ -32,19 +32,19 @@
 
 ```toml
 [dependencies]
-nsh-core = "0.11.1"
-nsh-base = "0.11.1"
+nsh-core = "0.12"
+nsh-base = "0.12"
 nsh-erika = { git = "https://github.com/KOPZWMZ/nsh_erika", tag = "v0.4.0" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.11.1", default-features = false }
+nsh-platform-linux = { version = "0.12", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.11.1", default-features = false }
+nsh-platform-windows = { version = "0.12", default-features = false }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # 注意 crate 名：Android 后端自称 `nsh`，所以用 `package` 改键名。
-nsh = { package = "nsh-platform-android", version = "0.11.1", default-features = false }
+nsh = { package = "nsh-platform-android", version = "0.12", default-features = false }
 
 # Linux 必需：erika 的 Vulkan 直接导入要补丁版 wgpu-hal，而 Cargo 不会把依赖仓库里的
 # [patch] 传下来 —— 每个外部 workspace 都得自己写一份。和 erika 同 tag。

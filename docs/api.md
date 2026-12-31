@@ -39,7 +39,7 @@ view()
 | 你要的东西 | 路径 |
 |---|---|
 | **简化模式的入口**（画面 / props） | `nsh_erika::{erika_video, ErikaVideo, ErikaVideoProps}` |
-| **简化模式的数据结构**（`src` 载荷 / 命令 / 事件） | `nsh_erika::simple::*`（`MediaSource`、`CommandRequest`、`VideoCommand`、`VideoEvent`、`VideoState`、`VideoProgress`、`VideoFrames`、`VideoTrack` …） |
+| **简化模式的数据结构**（`src` 载荷 / 命令 / 事件） | `nsh_erika::simple::*`（`MediaSource`、`CommandRequest`、`VideoCommand`、`VideoEvent`、`VideoState`、`VideoProgress`、`VideoFrames`、`VideoTrack`、`VideoDanmakuTrack` …） |
 | 播放器句柄 / 注册 / 控件名 / **画面（句柄路线）** | `nsh_erika::{ErikaPlayer, erika_video_for, register, COMPONENT_NAME, PlatformComponents}` |
 | 打开媒体的请求、播放状态 | `nsh_erika::{MediaRequest, PlayerState}`（高频，特意留在根上） |
 | 画布比例（枚举：跟片源 / 4:3 / 16:9 / 21:9） | `nsh_erika::CanvasAspect`（`simple` 里也有一份，给 `VideoCommand` 用） |
@@ -246,7 +246,7 @@ erika_video().src(uri).command(move || command.get())
 |---|---|---|---|
 | 状态 | presenter 侧：`volume` / `muted` / 弹幕字幕配置 / `error` | `status()` / `subscribe_status()` | **命令侧快照**：只在命令处理完之后是新的 |
 | 进度 | 位置 + 总时长（引擎算好） | `progress()` / `subscribe_progress()` | 10Hz，中间值可丢 |
-| 事件 | erika 的离散事件：状态 / **播完** / 缓冲 / 轨道 / 选轨 / 错误 | `subscribe_events()` | **每条转发**，晚订阅看不到 |
+| 事件 | erika 的离散事件：状态 / **播完** / 缓冲 / 轨道 / 选轨 / 弹幕轨 / 错误 | `subscribe_events()` | **每条转发**，晚订阅看不到 |
 
 三条规矩：
 
@@ -259,6 +259,12 @@ erika_video().src(uri).command(move || command.get())
 上游判好的"媒体自己放完了，不是 `stop()`"）。连播 / 结算用它，**别**拿
 `position ≈ duration` 去猜（seek 到片尾、没有 duration 的源都会误判）。
 要读 level 版用 `raw().is_stopped_at_end()`（逃生舱，默认关闭）。
+
+**弹幕轨**：`ErikaEvent::DanmakuTrackAdded` 在 `danmaku().add_track()` / `add_track_text()`
+成功解析后发出，带整条 `DanmakuTrackInfo`（`id` 就是后续偏移 / 开关 / 删除的句柄）。props
+路线没有句柄，由 `VideoEvent::DanmakuTrackAdded(VideoDanmakuTrack)` 转发，挂载时还会补发
+当前已有的弹幕轨。props 路线同样没有句柄可读 `frame_counters()`，组件每秒随进度推一份
+`VideoEvent::Frames(VideoFrames)`（累计值，速率自己差分）。
 
 | 方法 | 语义 | 来源 |
 |---|---|---|
@@ -300,7 +306,9 @@ set_interval(Duration::from_millis(200), move || {
 let danmaku = player.danmaku();
 
 danmaku.add_track(uri, "bilibili");        // 挂轨道（bilibili/xml/json/…；见 erika 文档）
+danmaku.add_track_text(xml_or_json, "内嵌"); // 内容直接给，不读文件 / URL
 danmaku.set_enabled(true);
+danmaku.set_composited(false);             // 不烧进视频帧；独立层自己画
 danmaku.set_track_enabled(track_id, true);
 danmaku.set_track_offset(track_id, -1_500_000);  // 单轨时间偏移（微秒）
 danmaku.set_global_offset(0);
@@ -313,6 +321,9 @@ let snapshot = danmaku.state();                  // 面板初始值：轨道、p
 - 弹幕有两种画法：**引擎合成**（Linux / Windows 默认，画进视频纹理，帧率跟出帧节奏）和
   **独立弹幕层** `danmaku_overlay(player)`（Android 默认；引擎只算布局，宿主 Canvas 按显示帧画，
   所以可以"视频按内容帧率 + 弹幕按显示帧"）。两者别同时开。
+- 自己写独立层时：先 `set_composited(false)`，再读 `player.danmaku_layout()`（这一帧的可见
+  条目布局；合成模式下是 `None`）；`danmaku_overlay()` 会自动做前者。`set_composited(false)`
+  只关"烧进视频帧"，排版 / 窗口规划照常推进。
 - 样式配置读 `danmaku::DanmakuSnapshot` 的**类型化视图**（`paint`/`text`/`placement`/`density`/
   `filter`）当初始值，别用 `default()`，否则会冲掉用户上次的设置。
 - 类型都在 `nsh_erika::danmaku::` 下（`DanmakuPaint` / `DanmakuText` / `DanmakuPlacement` /

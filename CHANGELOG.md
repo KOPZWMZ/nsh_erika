@@ -8,7 +8,7 @@
 
 ## [0.4.0] - 2026-12-31
 
-**跟随 liberika 0.4.0；新增按比例导出与字幕坐标空间。**
+**跟随 liberika 0.4.0 / NSH 0.12；新增画布比例、字幕坐标空间与超分；出帧与独立弹幕层接口有破坏性调整。**
 
 ### 新增
 
@@ -30,19 +30,40 @@
   视频矩形）或 `Output`（整块输出画布，含黑边）；`SubtitleSnapshot` 多 `layout` 字段。
   平时由 `set_canvas_aspect` 自动带；这个方法用于单独指定或手动覆盖。
   props 路线新增 `VideoCommand::SetCanvasAspect` / `VideoCommand::SetSubtitleLayout`。
-- 依赖升到 liberika `v0.4.0`。
+- **props 路线事件补充**：`VideoEvent::Frames(VideoFrames)`（每秒随进度带一份帧计数器快照）和
+  `VideoEvent::DanmakuTrackAdded(VideoDanmakuTrack)`；句柄侧新增
+  `ErikaEvent::DanmakuTrackAdded`、`ErikaDanmaku::add_track_text`、
+  `ErikaDanmaku::set_composited`、`ErikaPlayer::danmaku_layout`。
+- 依赖升到 liberika `v0.4.0`、nsh `0.12`。
+
+### 变更（破坏性）
+
+- **移除输出帧率设置**：`FrameRate` 枚举、`ErikaPlayer::set_frame_rate` / `frame_rate()`、
+  `ErikaStatus::frame_rate` 和 props `frame_rate` 全部删除。出帧节奏不再可调，只由
+  `content_due()` 按平台决定（Linux / Windows 16ms 上限，Android 内容帧序号）；原来需要固定
+  30 / 60 帧的场景改用独立弹幕层 `danmaku_overlay`。
+- **独立弹幕层换了 API**：`ErikaDanmakuSession` + `danmaku_layer(player, session)` 删除，
+  改为 `danmaku_overlay(player)`：挂载自动 `set_composited(false)`、卸载还原，布局 / 开关 /
+  样式仍走 `player.danmaku()`。需要自己画层时用 `set_composited(false)` +
+  `danmaku_layout()`。
+- **`FrameCounters` 移到 `state`**：从 `escape-hatch` 的 `video` 模块移到常驻的 `state`
+  （`nsh_erika::state::FrameCounters`）：`ErikaPlayer::frame_counters()` 现在不开逃生舱也能
+  写出返回类型；`video` 不再导出它。
+- **移除 `NSH_ERIKA_TRACE`**：出帧链路的临时诊断 / 探针整块删掉；看帧计数用
+  `frame_counters()`，平台诊断走逃生舱的 `runtime_snapshot()`。
+- **出帧尺寸不再封顶**：移除 0.3.3 的 1920×1080 导出上限，4K 画布按 4K 出帧（导出 / 合成成本
+  随像素数走）。
 
 ### 变更
 
-- **出帧节奏**：所有平台都由宿主按 vsync 敲门（`DisplayTick`），出不出由引擎 `content_due()` 判：
+- **出帧节奏**：宿主按自己的显示节拍敲门（`DisplayTick`；Linux GTK frame clock / Windows 16ms
+  ticker / Android Choreographer），出不出由引擎 `content_due()` 判：
   **Linux / Windows** 过 16ms 上限（≈62.5Hz；`schedule::FRAME_CAP` 相位累加，留 0.67ms 余量防
   vsync 抖动）就出（引擎合成弹幕）；**Android** 只按内容帧序号（那边弹幕是独立层，视频按
-  内容帧率走就够）。Windows 之前误按内容帧率走（弹幕只有 24fps），一并修了。
-- 清掉 `docs/api.md` 里过时的 `FrameRate` / `set_frame_rate` / `frame_rate` 描述
-  （那个 API 早前就删了）。
-- `FrameCounters` 从 `escape-hatch` 的 `video` 模块移到常驻的 `state`
-  （`nsh_erika::state::FrameCounters`）：`ErikaPlayer::frame_counters()` 现在不开逃生舱
-  也能写出返回类型。
+  内容帧率走就够）。Windows 之前误按内容帧率走（弹幕只有 24fps），一并修了；Windows 宿主由
+  16ms ticker 敲门（见修复）。
+- **去掉出帧的相位伺服 / 背压**：`pump_frame` 不再按宿主上屏计数推后下一拍，帧节拍只由
+  `content_due()` 决定（`frame_mark()` 的时机见修复）。
 - 出帧路径失败不再 latch（原 `video_unavailable`）：只写 `ErikaStatus::error` 并发
   `ErikaEvent::Error`，下一拍继续重试；避免一次瞬时失败（窗口/驱动抖动）把整个引擎
   永久锁成只剩音频。
@@ -56,6 +77,8 @@
   才升 HDR10 PQ，其余回落 SDR 并记 `fallback_reason`。还没有 DisplayListener（系统里改 HDR
   开关要重挂页面才生效）。**老版本 Android（12/13/14）目前还不兼容 HDR，会自动回退 SDR；
   修复已完成，需等上游更新后才能发版。**
+- **示例清理**：demo 去掉测试用的「全屏」按钮，`TEST_VIDEO` / `TEST_DANMAKU` 的兜底地址从
+  局域网 IP 改为 `127.0.0.1`。
 
 ### 修复
 
@@ -71,7 +94,8 @@
 
 - README / `docs/api.md` / `docs/linux.md` / `docs/windows.md` / `examples/README.md` 同步 0.4 的
   出帧模型（`DisplayTick` + `content_due()`）、独立弹幕层 `danmaku_overlay`、HDR / 超分 /
-  比例导出、`state::FrameCounters`，删掉已移除的 `FrameRate` / `NSH_ERIKA_TRACE` 等描述。
+  比例导出、`state::FrameCounters`，删掉已移除的 `FrameRate` / `NSH_ERIKA_TRACE` 等描述；
+  依赖示例升到 nsh `0.12`。
 
 ## [0.3.3] - 2026-12-09
 
