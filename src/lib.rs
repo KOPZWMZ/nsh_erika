@@ -235,6 +235,17 @@ pub mod state {
     pub use ::erika::TrackSelection;
 }
 
+/// 超分（luma upscaler）：模式枚举 + 能力查询。
+///
+/// 入口是 [`ErikaPlayer::set_upscaler`](crate::ErikaPlayer::set_upscaler) 与
+/// [`ErikaPlayer::supported_upscalers`](crate::ErikaPlayer::supported_upscalers)；
+/// 这里收它俩的参数 / 返回类型。
+pub mod upscaler {
+    pub use ::erika::renderer::pipeline::{
+        LumaUpscalerMode, UpscalerCapabilities, UpscalerDescriptor, UpscalerFamily,
+    };
+}
+
 /// **简化模式独有的数据类型**：`MediaSource`（`src` 的载荷）、命令、组件事件。
 ///
 /// 入口本身在根上：[`erika_video()`] / [`ErikaVideo`]。
@@ -264,6 +275,8 @@ pub mod simple {
     pub use crate::core::source::CanvasAspect;
     /// 字幕坐标空间（[`VideoCommand::SetSubtitleLayout`] 的参数）。
     pub use ::erika::core::SubtitleLayout;
+    /// 超分模式（[`VideoCommand::SetUpscaler`] 的参数）。
+    pub use ::erika::renderer::pipeline::LumaUpscalerMode;
 }
 
 /// 句柄侧的事件流：上游离散事件的转发 + 三条订阅出口。

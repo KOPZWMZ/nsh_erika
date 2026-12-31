@@ -10,6 +10,7 @@
 //! ```
 
 use nsh_erika::PlayerState;
+use nsh_erika::upscaler::LumaUpscalerMode;
 use std::sync::Mutex;
 use std::time::Duration;
 mod common;
@@ -17,6 +18,38 @@ use common::*;
 /// 每个用例都会建一个 `ErikaPlayer`（内部会起引擎线程、建渲染资源）。
 /// 并行跑会互相抢资源、日志也会串在一起，所以这里**串行化**。
 static LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn upscaler_capabilities_are_queryable_and_setting_is_quiet() {
+    let s = session(&LOCK);
+
+    // 能力是渲染器 / GPU 的事，没有媒体也能问；回执走引擎线程（最多等 200ms）。
+    let caps = s.player.supported_upscalers().expect("引擎线程应该有回执");
+    assert!(
+        caps.modes.iter().all(|d| d.mode != LumaUpscalerMode::Off),
+        "`modes` 是能选的内置模式（`Off` 由默认值表达），不该含它: {:?}",
+        caps.modes
+    );
+    assert!(
+        caps.modes
+            .iter()
+            .all(|d| !d.id.is_empty() && !d.name.is_empty()),
+        "每个模式都要有可存的 id 和给人看的名字: {:?}",
+        caps.modes
+    );
+
+    // 设置没有失败路径：不支持的请求由渲染器自己回退（不写 `status.error`）。
+    let mode = caps.modes.first().map_or(LumaUpscalerMode::Off, |d| d.mode);
+    s.player.set_upscaler(mode);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        s.player.last_error().is_none(),
+        "set_upscaler 不该写 error: {:?}",
+        s.player.last_error()
+    );
+    assert_eq!(s.player.state(), PlayerState::Idle, "改超分不该动播放状态");
+    s.player.set_upscaler(LumaUpscalerMode::Off);
+}
 
 #[test]
 fn new_player_starts_idle() {

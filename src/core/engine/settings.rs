@@ -1,4 +1,4 @@
-//! `SettingsCmd`:音量 / 倍速 / 输出帧率 / 音轨 / 字幕轨。
+//! `SettingsCmd`:音量 / 倍速 / 音轨 / 字幕轨 / 画布比例 / 超分。
 //!
 //! 都不改变"在播/不在播",但都会动 presenter 或引擎的出帧状态:
 //!
@@ -55,6 +55,8 @@ impl ErikaEngine {
                     p.set_subtitle_layout(layout)
                 });
             }
+            // 超分：上游 `set_luma_upscaler` 没有失败路径（不支持的请求由渲染器回退并计数）。
+            SettingsCmd::Upscaler(mode) => self.presenter.set_luma_upscaler(mode),
         }
     }
 }

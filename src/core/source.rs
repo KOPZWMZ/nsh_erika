@@ -121,7 +121,7 @@ pub(crate) fn export_size(aspect: Option<f32>, width: u32, height: u32) -> (u32,
 ///   输出画布（`SubtitleLayout::Output`）。
 ///
 /// 只有 **Linux（dma-buf）与 Windows（共享纹理）** 有导出几何（控件按比例算
-/// [`export_size`]）；**Android 没有**（画布就是元素盒子），那边这个设置只剩字幕
+/// `export_size`）；**Android 没有**（画布就是元素盒子），那边这个设置只剩字幕
 /// 坐标空间那一步。
 ///
 /// ```ignore

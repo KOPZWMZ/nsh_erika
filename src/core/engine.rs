@@ -16,6 +16,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::core::capabilities::Capabilities;
 use crate::core::cmd::ErikaCmd;
 use crate::core::listener::ErikaEvent;
 use crate::core::player::{
@@ -108,8 +109,16 @@ pub(crate) struct ErikaEngine {
     pub(super) last_export: Option<(u32, u32)>,
 }
 impl ErikaEngine {
-    pub(crate) fn new(frames: Arc<FrameSlot>, danmaku: Arc<DanmakuSlot>, canvas: Canvas) -> Self {
+    pub(crate) fn new(
+        frames: Arc<FrameSlot>,
+        danmaku: Arc<DanmakuSlot>,
+        canvas: Canvas,
+        capabilities: Capabilities,
+    ) -> Self {
         let presenter = new_presenter().unwrap_or_else(|e| panic!("{e}"));
+        // 能力（渲染器 / GPU 支持什么）**建好引擎就不再变** —— 在这里探一次写进共享的
+        // `OnceLock`，句柄那边直读（不出命令、不等回执）。要加别的能力探测就加在这。
+        capabilities.publish_upscalers(presenter.supported_upscalers());
         let player_events = presenter.player().subscribe();
 
         let schedule = Schedule::new();

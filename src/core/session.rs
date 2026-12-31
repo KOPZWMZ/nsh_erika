@@ -8,6 +8,7 @@ use actor_lite::ActorHandle;
 use crate::{
     ErikaPlayer,
     core::{
+        capabilities::Capabilities,
         engine::ErikaEngine,
         source::{Canvas, DanmakuSlot, FrameSlot, ViewSource},
     },
@@ -31,6 +32,8 @@ pub struct ErikaSession {
     pub(crate) player: erika::Player,
     /// 独立弹幕层的邮箱（引擎写、UI 读）。和帧槽一样由会话持有、克隆给引擎。
     pub(crate) danmaku: Arc<DanmakuSlot>,
+    /// 这台引擎的能力（引擎写一次、句柄直读）。
+    pub(crate) capabilities: Capabilities,
 }
 impl ErikaSession {
     /// 建一台引擎。**唯一的所有者**由此产生：`Drop` 时摘表 + 停引擎。
@@ -41,6 +44,8 @@ impl ErikaSession {
         let frames = Arc::new(FrameSlot::new());
         let danmaku = Arc::new(DanmakuSlot::new());
         let canvas = Canvas::new();
+        // 这台引擎的能力（不变的那部分）：引擎建好时写一次，句柄直读。
+        let capabilities = Capabilities::default();
         let (tx, rx) = std::sync::mpsc::channel();
         // `try_spawn_thread` 把"构造阶段 panic"变成可回传的错误
         // (没有 Vulkan 时 `ErikaEngine::new` 就是在这里炸的)。
@@ -48,8 +53,9 @@ impl ErikaSession {
             let frames = frames.clone();
             let danmaku = danmaku.clone();
             let canvas = canvas.clone();
+            let capabilities = capabilities.clone();
             move || {
-                let engine = ErikaEngine::new(frames, danmaku, canvas);
+                let engine = ErikaEngine::new(frames, danmaku, canvas, capabilities);
                 let player = engine.player_clone();
                 let _ = tx.send(player);
                 engine
@@ -68,6 +74,7 @@ impl ErikaSession {
             engine,
             player,
             danmaku,
+            capabilities,
         })
     }
     /// 借出一个**无票**句柄：它永远不能被认领，只用来发命令 / 读状态。
@@ -77,6 +84,7 @@ impl ErikaSession {
             player: self.player.clone(),
             engine: self.engine.clone(),
             danmaku: self.danmaku.clone(),
+            capabilities: self.capabilities.clone(),
             session: None,
         }
     }

@@ -42,6 +42,7 @@ view()
 | 播放器句柄 / 注册 / 控件名 / **画面（句柄路线）** | `nsh_erika::{ErikaPlayer, erika_video_for, register, COMPONENT_NAME, PlatformComponents}` |
 | 打开媒体的请求、播放状态 | `nsh_erika::{MediaRequest, PlayerState}`（高频，特意留在根上） |
 | 画布比例（枚举：跟片源 / 4:3 / 16:9 / 21:9） | `nsh_erika::CanvasAspect`（`simple` 里也有一份，给 `VideoCommand` 用） |
+| 超分：模式枚举 + 能力查询 | `nsh_erika::upscaler::*`（`LumaUpscalerMode` / `UpscalerCapabilities` / `UpscalerDescriptor` / `UpscalerFamily`；`LumaUpscalerMode` 在 `simple` 里也有一份） |
 | 弹幕：句柄 + 快照 + 五组样式 | `nsh_erika::danmaku::*` |
 | 字幕：句柄 + 快照 + 外观 / 版面 / 延迟 | `nsh_erika::subtitle::*` |
 | 轨道：列表 / 选择 / 外挂字幕 | `nsh_erika::tracks::*` |
@@ -173,6 +174,7 @@ player.seek(Duration::from_secs(30)); // 跳转
 player.set_volume(0.8);               // 0.0..=1.0（f32）
 player.set_muted(true);               // 静音（**不改变** volume）
 player.set_rate(1.5);                 // 倍速
+player.set_upscaler(LumaUpscalerMode::Off); // 超分（见下面「超分」）
 ```
 
 - 这些方法**都是立即返回**的：命令进引擎的队列，引擎在自己的线程里处理。
@@ -273,6 +275,7 @@ erika_video().src(uri).command(move || command.get())
 | `video_size()` | 视频原始宽高（宿主按比例摆画面用；Android 必须用） | 直连 |
 | `canvas_size()` | 画布/导出尺寸（物理像素，决定出帧分辨率与字幕排版视口）；`None` = 还没算出来 / Android 没有导出几何 | 共享几何 |
 | `canvas_aspect()` | 当前画布比例（`CanvasAspect`，默认 `Source` = 跟片源；读共享几何，最多滞后一条命令。Android 恒为 `Source`） | 引擎 |
+| `supported_upscalers()` | 本机支持的超分模式（`Option<UpscalerCapabilities>`；建引擎时探一次，之后直读） | 共享能力（`OnceLock`） |
 
 **UI 推荐做法**：低频界面 `set_interval(200ms)` 拉一次就够（按钮按下时再乐观写一遍）；
 要"发生那一刻立刻反应"（播完切下一集、缓冲指示器、错误提示）就订阅事件，见上面三条通道。
@@ -366,6 +369,33 @@ player.set_canvas_aspect(CanvasAspect::Ratio4x3);   // CanvasAspect::Source = �
 - 读回：`player.canvas_aspect()`、`player.subtitle().state().layout`。
 - props 路线（`erika_video()`）对应 `VideoCommand::SetCanvasAspect`
   （同样自动带字幕布局）/ `VideoCommand::SetSubtitleLayout`（手动覆盖）。
+
+---
+
+## 超分（luma upscaler）
+
+```rust
+use nsh_erika::upscaler::LumaUpscalerMode;
+
+// 这台机器能选什么（建好引擎时探一次，之后就是直读）
+if let Some(caps) = player.supported_upscalers() {
+    for descriptor in &caps.modes {
+        // descriptor.id（存这个字符串）/ name / group_name / family
+    }
+}
+player.set_upscaler(LumaUpscalerMode::ArtCnnC4F16);   // 立即返回
+```
+
+- **模式**：`LumaUpscalerMode`（默认 `Off`；ArtCNN 家族 / Anime4K / FSR / 平台模式…）。
+  它有 `label()`（存字符串 id）和 `parse()`（读回来），适合 app 持久化。
+- **能力**：`supported_upscalers() -> Option<UpscalerCapabilities>`：
+  `modes: Vec<UpscalerDescriptor>`（**排除了 `Off` 与 `Custom`**，带 `group_id` / `group_name`
+  可直接做分组菜单）+ `supports_custom_network`（能不能跑运行时加载的 `.esr` 模型）+
+  `supports_post_process`。能力建好渲染器后就不变，所以建引擎时探一次存进共享的
+  `OnceLock`，之后是直读：**不过引擎线程、不等回执**。
+- `set_upscaler` **没有失败路径**：这台机器不支持的请求由渲染器自己回退并计数（不写
+  `status.error`）。想读"现在实际生效的模式 / 回退原因 / 出帧耗时"走后面的诊断接口。
+- props 路线：`VideoCommand::SetUpscaler(mode)`（读侧只有诊断，没有 state prop）。
 
 ---
 

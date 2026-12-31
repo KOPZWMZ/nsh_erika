@@ -20,6 +20,12 @@
   元素盒子），这个开关只剩字幕坐标空间那一步。
 - `ErikaPlayer::canvas_size()`：当前画布（导出）尺寸（物理像素），和 `video_size()`（片源原始宽高）
   分开报；`None` = 还没算出来 / Android 没有导出几何。
+- **超分（luma upscaler）**：`ErikaPlayer::set_upscaler(LumaUpscalerMode)`（立即返回，无失败路径）
+  + `ErikaPlayer::supported_upscalers() -> Option<UpscalerCapabilities>`（建引擎时探一次写进
+  共享 `OnceLock`，之后直读；`modes` 排除了 `Off` / `Custom`，带 `id` / `name` / `group_name` /
+  `family`）。
+  新模块 `nsh_erika::upscaler` re-export 上游的 `LumaUpscalerMode` / `UpscalerCapabilities` /
+  `UpscalerDescriptor` / `UpscalerFamily`；props 路线加 `VideoCommand::SetUpscaler`。
 - **字幕坐标空间**：`ErikaSubtitle::set_layout(SubtitleLayout)` —— `Picture`（默认，相对
   视频矩形）或 `Output`（整块输出画布，含黑边）；`SubtitleSnapshot` 多 `layout` 字段。
   平时由 `set_canvas_aspect` 自动带；这个方法用于单独指定或手动覆盖。

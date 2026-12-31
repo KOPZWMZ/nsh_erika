@@ -40,6 +40,7 @@ use crate::core::source::CanvasAspect;
 use erika::danmaku::DanmakuLayoutConfig;
 #[cfg(feature = "escape-hatch")]
 use erika::presenter::PresenterRuntime;
+use erika::renderer::pipeline::LumaUpscalerMode;
 
 /// 逃生舱:交给引擎线程执行的任意 presenter 操作。
 ///
@@ -120,6 +121,10 @@ pub(crate) enum SettingsCmd {
     /// 顺带把字幕坐标空间切到对应的默认值（固定比例 → `Output`，`Source` → `Picture`）。
     /// Android 没有导出几何，只剩字幕那一步。
     CanvasAspect(CanvasAspect),
+    /// 超分（luma upscaler）模式。上游 `set_luma_upscaler` 无失败路径：不支持的模式由
+    /// 渲染器自己回退并计数（读状态用 [`ErikaPlayer::supported_upscalers`]
+    /// + 后面的诊断接口）。
+    Upscaler(LumaUpscalerMode),
 }
 
 /// 弹幕:开关 / 加轨 / 样式 / 清空。

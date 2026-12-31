@@ -84,6 +84,7 @@
 
 use crate::core::cmd::{ErikaCmd, PlaybackCmd, SettingsCmd, SubtitleCmd};
 
+use crate::core::capabilities::Capabilities;
 use crate::core::engine::ErikaEngine;
 use crate::core::registry::resolve;
 use crate::core::session::{ErikaSession, RESIDENT_SESSION};
@@ -97,6 +98,7 @@ use crate::events::{ErikaEventsListener, ErikaProgressListener, ErikaStatusListe
 use actor_lite::ActorHandle;
 #[cfg(feature = "escape-hatch")]
 use erika::presenter::PresenterRuntime;
+use erika::renderer::pipeline::{LumaUpscalerMode, UpscalerCapabilities};
 use erika::{ChapterInfo, MediaRequest, Player, PlayerState, TrackInfo, TrackSelection};
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 
@@ -215,6 +217,8 @@ pub struct ErikaPlayer {
     pub(crate) engine: ActorHandle<ErikaEngine>,
     /// 独立弹幕层的邮箱（引擎写、UI 读）。合成模式下里面一直是 `None`。
     pub(crate) danmaku: Arc<DanmakuSlot>,
+    /// 这台引擎的能力（引擎建好时写一次，句柄直读）。见 [`Capabilities`](crate::core::capabilities::Capabilities)。
+    pub(crate) capabilities: Capabilities,
     /// 所有权票据：**只有 `new()` 产出的句柄带**，组件内部自建的没有。
     /// 组件挂载时 `adopt()` 把它取走 —— 从此关机权归组件。
     pub(crate) session: Option<Arc<Mutex<Option<ErikaSession>>>>,
@@ -275,6 +279,7 @@ impl ErikaPlayer {
             player: session.player.clone(),
             engine: session.engine.clone(),
             danmaku: session.danmaku.clone(),
+            capabilities: session.capabilities.clone(),
             session: Some(Arc::new(Mutex::new(Some(session)))),
         })
     }
@@ -292,6 +297,7 @@ impl ErikaPlayer {
             player: session.player.clone(),
             engine: session.engine.clone(),
             danmaku: session.danmaku.clone(),
+            capabilities: session.capabilities.clone(),
             session: None, // 无票：组件只显示，不关机
         })
     }
@@ -526,6 +532,27 @@ impl ErikaPlayer {
     pub fn canvas_size(&self) -> Option<(u32, u32)> {
         let export = resolve(self.id)?.canvas_export_size();
         (export.0 > 0 && export.1 > 0).then_some(export)
+    }
+
+    /// 超分（luma upscaler）模式。**立即返回**（走引擎队列）。
+    ///
+    /// 默认 [`LumaUpscalerMode::Off`]。上游 `set_luma_upscaler` 没有失败路径：当前渲染器 /
+    /// 设备不支持的请求由它自己回退并计数 —— 能选哪些先问
+    /// [`supported_upscalers`](Self::supported_upscalers)。播放中随时可切（渲染器会重建管线）。
+    pub fn set_upscaler(&self, mode: LumaUpscalerMode) {
+        self.send_settings(SettingsCmd::Upscaler(mode));
+    }
+
+    /// 当前渲染器 / GPU 支持的超分模式与着色器能力（`UpscalerCapabilities`）。
+    ///
+    /// **直读句柄自己那份**（`OnceLock`，和 `danmaku` 邮箱一样由会话克隆给引擎和句柄）：
+    /// 建引擎时探一次，之后就是一次克隆 —— 不过引擎线程、不等回执、也不查注册表。
+    /// `None` = 引擎还没建好 / 已销毁。
+    ///
+    /// 能力建好渲染器后就不变；`modes` 排除了 `Off` 与 `Custom`
+    /// （后者看 `supports_custom_network`）。
+    pub fn supported_upscalers(&self) -> Option<UpscalerCapabilities> {
+        self.capabilities.upscalers().cloned()
     }
 
     /// 获取当前的视频解码帧数，引擎渲染帧数。

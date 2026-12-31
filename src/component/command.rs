@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use erika::core::SubtitleLayout;
+use erika::renderer::pipeline::LumaUpscalerMode;
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 
 use crate::ErikaPlayer;
@@ -125,6 +126,8 @@ pub enum VideoCommand {
     SetCanvasAspect(CanvasAspect),
     /// 字幕坐标空间：`Picture`（相对视频矩形）或 `Output`（整块输出画布，含黑边）。
     SetSubtitleLayout(SubtitleLayout),
+    /// 超分模式（能选哪些先问 `ErikaPlayer::supported_upscalers`）。
+    SetUpscaler(LumaUpscalerMode),
 }
 
 impl JsValue for VideoCommand {
@@ -169,6 +172,7 @@ pub(crate) fn dispatch(player: &ErikaPlayer, command: VideoCommand) {
         VideoCommand::ClearDanmaku => player.danmaku().clear(),
         VideoCommand::SetCanvasAspect(aspect) => player.set_canvas_aspect(aspect),
         VideoCommand::SetSubtitleLayout(layout) => player.subtitle().set_layout(layout),
+        VideoCommand::SetUpscaler(mode) => player.set_upscaler(mode),
     }
 }
 
