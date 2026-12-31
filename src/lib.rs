@@ -53,7 +53,7 @@
 //! │ source.rs   ViewSource  + FrameSlot + FrameImage（帧载荷）       │
 //! └──────────────────────────────────────────────────────────────────────┘
 //! ┌ 平台适配层 —— 唯一允许出现 gtk / D2D 的地方 ─────────────────────────┐
-//! │ linux/native_view.rs   ErikaView：`gtk::Picture` + tick 回调          │
+//! │ linux/native_view.rs   ErikaSurface（自定义 GtkWidget）+ tick 回调     │
 //! │ linux/frames.rs        FrameBinder：FrameImage → `GdkDmabufTexture`   │
 //! │ windows/native_view.rs ErikaView：`draw(&ID2D1DeviceContext, size)`   │
 //! └──────────────────────────────────────────────────────────────────────┘
@@ -62,7 +62,7 @@
 //! ## 画面怎么到屏幕上
 //!
 //! **Linux**：erika 的渲染器把合成结果导出成**线性 dma-buf**（`export_frame_dmabuf`），控件用
-//! `GdkDmabufTexture` 直接导入交给 `gtk::Picture`。我们这边不建 Vulkan 设备，也不需要
+//! `GdkDmabufTexture` 直接导入交给自定义的 `GtkWidget`（`ErikaSurface`）画。我们这边不建 Vulkan 设备，也不需要
 //! 导入外部纹理。
 //!
 //! **Windows**：erika 没有 dma-buf 那种导出接口，走它现成的 Flutter texture 出口 ——
@@ -134,7 +134,7 @@
 //!
 //! | 平台 | 出帧 | 控件 | 状态 |
 //! |---|---|---|---|
-//! | Linux | erika 导出线性 dma-buf → `GdkDmabufTexture` → `gtk::Picture` | `linux/native_view.rs` | 跑通（含 VA-API 直通） |
+//! | Linux | erika 导出线性 dma-buf → `GdkDmabufTexture` → `ErikaSurface`（GtkWidget） | `linux/native_view.rs` | 跑通（含 VA-API 直通） |
 //! | Windows | D3D11 共享纹理 → `OpenSharedResource` → D2D `DrawBitmap` | `windows/native_view.rs` | 跑通（硬解 + 弹幕） |
 //! | Android | erika 自建 Vulkan swapchain，直接画进 `SurfaceView` 的 `ANativeWindow` | `android/native_view.rs` | 接线中（无帧载荷） |
 //! | macOS | 未做 | — | `compile_error!` 在编译期挡住 |

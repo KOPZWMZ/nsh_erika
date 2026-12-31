@@ -256,7 +256,7 @@ impl ErikaView {
         });
 
         // 显示器自己报的刷新率（**不是**我们假设的 16.667ms）：电视 / 盒子的 HDMI 输出
-        // 常见 59.94 或 50Hz，自驱节拍的"分母"到底是多少，日志里要有个权威值。
+        // 常见 59.94 或 50Hz，出帧节拍的"分母"到底是多少，日志里要有个权威值。
         match context.with_env(|env| display_info_of(env, &android_context)) {
             Ok((hz, mode_hz)) => {
                 log::info!(

@@ -10,13 +10,18 @@
 
 - **这是播放内核的桥，不是播放器**：没有播放列表、没有进度条、没有 UI，控制条由调用者用自己的
   NSH 元素画。解码 / 同步 / 字幕（libass）/ 弹幕 / 音频全在 erika。
-- **引擎自驱的推模型**：出帧的节奏和触发都在引擎里 —— 自己的调度器（`Schedule`：帧 / 进度两个
-  节拍）到点渲一帧、发布进**帧邮箱**（1 格，最后写入者胜）。宿主（GTK frame clock / D2D `draw` /
-  Android 窗口）只是呈现时机，取**最新**一帧，不参与"要不要渲"。
+- **宿主敲 vsync，引擎定节奏**：宿主每个显示帧发一次 `DisplayTick`，引擎的 `content_due()`
+  决定这一拍出不出帧 —— Linux / Windows 走 16ms 上限（≈62.5Hz，合成弹幕需要），Android
+  只按内容帧序号（视频跟片源帧率，弹幕由独立层按显示帧画）。出的帧进**帧邮箱**（1 格，
+  最后写入者胜）；宿主只负责展示最新一帧。
 - **画面零 CPU 回读**：Linux 走线性 dma-buf → `GdkDmabufTexture`；Windows 走 D3D11 共享纹理 →
   `OpenSharedResource` → D2D `DrawBitmap`；Android 由 erika 自建 Vulkan swapchain 直接画进
   `SurfaceView` 的 `ANativeWindow`。
-- **输出帧率可选**：`FrameRate::{Auto, Fps30, Fps60}` —— `Auto`（默认）跟容器的源帧率。
+- **独立弹幕层**：`danmaku_overlay()` —— 引擎算布局、宿主 Canvas 按显示帧画，可以"视频按
+  内容帧率 + 弹幕按显示帧"；引擎合成弹幕也保留（Linux / Windows 默认）。
+- **HDR / 超分 / 画布比例**：Android HDR10 自动协商（Linux / Windows 固定 SDR；老版本 Android
+  仍会自动回退 SDR，修复待上游更新）；超分
+  `set_upscaler` + 能力查询；`CanvasAspect` 固定比例导出与 `SubtitleLayout` 字幕坐标空间。
 - **两条路线**：
   - `erika_video()` —— 引擎由组件建、也由组件销毁；控制走 props / 事件 / 命令。
   - `erika_video_for(player)` —— 页面建引擎，组件认领所有权并显示；句柄拥有全能力。
@@ -27,24 +32,24 @@
 
 ```toml
 [dependencies]
-nsh-core = "0.8"
-nsh-base = "0.8"
-nsh-erika = { git = "https://github.com/KOPZWMZ/nsh_erika", tag = "v0.3.3" }
+nsh-core = "0.11.1"
+nsh-base = "0.11.1"
+nsh-erika = { git = "https://github.com/KOPZWMZ/nsh_erika", tag = "v0.4.0" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.8", default-features = false }
+nsh-platform-linux = { version = "0.11.1", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.8", default-features = false }
+nsh-platform-windows = { version = "0.11.1", default-features = false }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # 注意 crate 名：Android 后端自称 `nsh`，所以用 `package` 改键名。
-nsh = { package = "nsh-platform-android", version = "0.8", default-features = false }
+nsh = { package = "nsh-platform-android", version = "0.11.1", default-features = false }
 
 # Linux 必需：erika 的 Vulkan 直接导入要补丁版 wgpu-hal，而 Cargo 不会把依赖仓库里的
-# [patch] 传下来 —— 每个外部 workspace 都得自己写一份。和 erika 同来源（现在都跟 main）。
+# [patch] 传下来 —— 每个外部 workspace 都得自己写一份。和 erika 同 tag。
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/AimesSoft/liberika", branch = "main" }
+wgpu-hal = { git = "https://github.com/AimesSoft/liberika", tag = "v0.4.0" }
 ```
 
 ⚠️ **先别急着 `cargo build`** —— erika 还要本地原生依赖，三个平台的备法完全不同：
@@ -92,7 +97,7 @@ view()
 nsh_erika::erika_video().src(uri).playing(true).volume(0.8)
 ```
 
-`playing` / `muted` / `volume` / `rate` / `frame_rate` **不写 = 不干预**（`playing` 不写不会自动播）。
+`playing` / `muted` / `volume` / `rate` **不写 = 不干预**（`playing` 不写不会自动播）。
 
 ### Android
 
@@ -122,15 +127,16 @@ nsh_erika::erika_video().src(uri).playing(true).volume(0.8)
 
 - **不要把画面放进会重跑的区域**（`when` / `dynamic` / 列表）：区域重跑 = 组件重建 = **新引擎**
   （`new_static()` 的常驻句柄除外，重建只是重新绑定画面）。
-- **合成模式下弹幕帧率 = 输出帧率**：要 60 的弹幕就 `FrameRate::Fps60`；要"视频 24 + 弹幕 60"
-  用独立弹幕层 `danmaku_layer`（两者别同时开）。
+- **独立弹幕层 vs 引擎合成**：Android 默认用独立弹幕层 `danmaku_overlay(player)`（视频按内容
+  帧率 + 弹幕按显示帧）；Linux / Windows 默认引擎合成（弹幕跟出帧节奏）。两者别同时开，
+  `danmaku_overlay` 挂载时自己 `set_composited(false)`、卸载还原。
 - **`nsh run` / `nsh build` 的 `[patch]` 写在 app 的 `Cargo.toml` 里**（四个 demo 各带一份）：
   nsh 生成的 manifest 才是 workspace 根，它只带 app manifest（`nsh.json` 旁边那份）的
   `[patch]`，不看仓库根的。少一份就会拿到 crates.io 的 wgpu-hal。
 - **上游类型只从 `nsh_erika::erika` 拿**：别在 `Cargo.toml` 里再依赖 liberika，git rev 对不齐
   就是两个 crate、两套类型。
-- **出帧不可用只上报、不降级**：原因写进 `player.status().error` / `simple::VideoEvent::Error`，
-  要不要换实现由调用者决定。
+- **出帧不可用只上报、不降级、不锁死**：原因写进 `player.status().error` / `simple::VideoEvent::Error`，
+  下一拍还会继续尝试；要不要换实现或停止由调用者决定。
 
 ## 适配平台
 

@@ -63,10 +63,10 @@ Cargo **不会**把依赖仓库里的 `[patch.crates-io]` 传下来，所以每�
 
 ```toml
 [dependencies]
-erika = { git = "https://github.com/AimesSoft/liberika", branch = "main", features = ["wgpu"] }
+erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.4.0", features = ["wgpu"] }
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/AimesSoft/liberika", branch = "main" }
+wgpu-hal = { git = "https://github.com/AimesSoft/liberika", tag = "v0.4.0" }
 ```
 
 - **两个来源必须一致**（同 tag 或同 branch）：HAL 和引擎来自同一个 commit，否则可能对不上。
@@ -84,24 +84,12 @@ wgpu-hal = { git = "https://github.com/AimesSoft/liberika", branch = "main" }
   cargo tree -i wgpu-hal     # 来源应显示 liberika
   ```
 
-#### 用 `nsh run` 时的额外一步（nsh 0.5.0 的限制）
+#### 用 `nsh run` 时
 
-`[patch]` **只在 workspace 根 manifest 生效**。nsh 0.5.0 会把生成的 `.nsh/rust/Cargo.toml`
-当作虚拟 workspace 根，应用自己 manifest 里那份 `[patch]` 因此被忽略（cargo 只打一条
-"patch for the non root package will be ignored"），`nsh run` 于是退回 registry 的 `wgpu-hal`，
-报 `no method named set_external_initial_usage`。而 `cargo check` / `cargo run` 是好的
-（那时应用的 manifest 就是根）。
-
-所以 `nsh run` 还要在 `.cargo/config.toml` 里放一条**配置级**覆盖 —— 它不受 workspace 根限制：
-
-```toml
-# 路径按「本 config 所在目录的上一级」解析
-paths = [".vendor/wgpu-hal"]
-```
-
-代价是 cargo 会打一条 `path override for crate wgpu-hal has altered the original list of
-dependencies` 警告（`paths` 是在解析之后硬改源码位置，cargo 自己说这"不保证行为正确"）。
-它没有实际影响，只是噪音：**等 nsh 支持把应用的 `[patch]` 带进生成的根之后就能删掉。**
+nsh **0.10 起**生成的 workspace 会读取 app 自己 manifest 里的 `[patch.crates-io]`，所以把上面
+这份 `[patch]` 写在 app 的 `Cargo.toml` 里即可（四个 demo 各带一份）。旧版 nsh 0.5 需要的
+`.cargo/config.toml` `paths` 覆盖已经不需要了（`paths` 会带
+`path override for crate wgpu-hal has altered the original list of dependencies` 警告，别再用）。
 
 ### 2.2 `libass`：跑一次 upstream 的构建脚本
 
@@ -169,24 +157,15 @@ TEST_DANMAKU=off TEST_VIDEO=/path/to/video.mkv nsh run      # 不挂弹幕（量
 
 ## 4. 验证
 
-**① 硬解生效**（`RUST_LOG=nsh_erika=info` 或看 erika 的 event 日志）：
+**① 硬解**：`demo_handle` / `demo_danmaku` 底栏的「解码」来自 `frame_counters().decoded`。
+想看硬件/软件分别计数可用逃生舱读
+`player.call_with(|p| p.runtime_snapshot().renderer.hardware_video_frames)`（`software_video_frames`
+是软解）。软解时 CPU 占用会明显升高。
 
-```json
-{"event":"video_decoder_changed","activeBackend":"vaapi","codec":"hevc","requestedBackend":"vaapi"}
-```
-
-看到 `software` 就说明硬解没接上（驱动/权限/`/dev/dri`）。
-
-**② 出帧节奏**（`NSH_ERIKA_TRACE=1`）：
-
-```
-[nsh-erika] tick ≈60/s paint ≈60/s maxgap=17ms stalls=0 gaps[准=58 +1=2 +2=0 +3↑=0] export=1.2ms gdk=0.6ms busy=0.1/1.7ms
-```
-
-- `tick` = GTK 帧时钟每秒叫我们几次；`paint` = 真的换上屏幕了几次（引擎发的新帧数）；
-- `gaps[准/+1/+2/+3↑]` = 每两拍的间隔按"丢了几个刷新周期"分桶，`stalls` 是丢掉 ≥1 拍的总数；
-- 有弹幕时 `paint ≈ 输出帧率`（弹幕每帧都在动），无弹幕时 `≈ 片源帧率`；
-- 暂停时 `paint` 掉到 0（引擎不发布新帧），`tick` 照旧 —— 出帧节奏在引擎里，宿主只是取货。
+**② 出帧节奏**：宿主（GTK frame clock）每显示帧发一次 `DisplayTick`；Linux 是引擎合成弹幕，
+走 16ms 上限（≈60 帧/s）。`frame_counters()` 的 `decoded` ≈ 片源帧率，`rendered` ≈ 出帧次数
+（60Hz 屏上约 60/s，包含重复合成同一内容帧），`presented` 是宿主真正上屏的次数。暂停时 `rendered`
+不涨；示例底栏按秒显示 `上屏 / 解码 / 白渲`。
 
 **③ 集成测试**（需要 GPU + `/dev/dri`）：
 
@@ -194,7 +173,7 @@ TEST_DANMAKU=off TEST_VIDEO=/path/to/video.mkv nsh run      # 不挂弹幕（量
 bash scripts/test-integration.sh --keep-going
 ```
 
-四个用例：`engine_state` / `engine_open` / `engine_playback` / `frame_output`。
+五个用例：`engine_state` / `engine_open` / `engine_playback` / `events` / `frame_output`。
 `frame_output` 会 mmap 读 dma-buf 断言"不是纯黑、画面在动"——**RADV 不允许 mmap dma-buf**，
 所以脚本会额外用 lavapipe（`vulkan-swrast`）再跑一遍像素级断言；装了软件 Vulkan 才有这一遍。
 
@@ -206,47 +185,30 @@ bash scripts/test-integration.sh --keep-going
 | --- | --- |
 | 需要两个补丁前置 | 见 §2，一步脚本；升级 erika 要重跑 |
 | 只能"拉"模式 | GTK4 没有 per-widget 原生窗口，Wayland 也不允许外来 subsurface，所以注入/直通两条路都不可行 |
-| 出帧在引擎里 | 引擎自驱（推模型）：按 `FrameRate` 的节拍渲一帧、发布进帧槽，GTK 的帧时钟只取**最新**一帧，不判断节奏。`Auto`（默认）跟源（24fps 的片子就 24 次/秒），也可以显式设成 30 / 60，见下面的规矩 |
-| 弹幕与视频同纹理 | 弹幕是画进同一张 dma-buf 的，所以**合成模式下弹幕帧率 = 输出帧率**。要 60 弹幕把 `FrameRate` 设成 `Fps60`（视频内容重复合成）；要"视频 24 + 弹幕 60"用**独立弹幕层**（`danmaku_layer` + `ErikaDanmakuSession`，宿主侧 Canvas 画，和视频解耦） |
+| 出帧节奏 | 宿主每显示帧发 `DisplayTick`，引擎 `content_due()` 按 16ms 上限（≈62.5Hz）决定。Linux 弹幕由引擎合成，所以 60Hz 屏上约 60 帧/s（视频会被重复合成），见 §5.1 |
+| 弹幕与视频同纹理 | 引擎合成模式下弹幕画进同一张 dma-buf，帧率跟出帧节奏走。要"视频按内容 + 弹幕按显示帧"用**独立弹幕层** `danmaku_overlay`（宿主 Canvas 画，引擎只算布局）；Linux 也能用 |
 | 4K 高帧率未实测 | dma-buf 路本来没有拷贝，风险主要在导出/提交开销 |
 
-### 5.1 默认规矩：**按源的节奏出帧**
+### 5.1 出帧节奏
 
-这个策略现在是一个显式设置 [`FrameRate`](../src/core/schedule.rs)：
+宿主（GTK frame clock）每个显示帧发一次 `DisplayTick`，出不出帧由引擎 `content_due()` 判：
 
-- `Auto`（默认）：按源的出帧节奏；
-- `Fps30` / `Fps60`：固定目标节奏，覆盖源的节奏（合成模式下弹幕也跟着它走）。
+- **Linux**：16ms 上限（≈62.5Hz；`schedule::FRAME_CAP` 是相位累加的 `Tick`，留 0.67ms 余量防
+  vsync 抖动）。Linux 的弹幕由引擎合成，所以 60Hz 屏上通常每个显示帧都出一帧；
+- **Android**：只按内容帧序号（视频跟片源帧率走；弹幕用独立弹幕层，由宿主按显示帧画）；
+- **没有可调的 `FrameRate` 设置**（这个 API 已删除）。
 
-下面说的是 `Auto`。GTK 的帧时钟是 60Hz，但内容的节奏不是：24fps 的视频只有 24 次新画面。如果每个 tick 都渲染一帧：
+两条机制不能改（测试在 `cargo test --lib schedule`）：
 
-- 24fps 的内容会被重新渲染 + 重新拷贝 60 次/秒，**GPU 白烧约 2.5 倍**（实测 80~90% 对 48%）；
-- 60 次发布里混着 24 次真内容，采样相位一直在漂，60Hz 上的 3:2 节奏被打乱成
-  2/3/2/4 —— 眼睛看到的就是"**一跳一跳**"，而且**帧率数字看起来还挺高**。
+1. **计划时间要累加**（`next += every`）。写成"从现实时刻重新起算"会被唤醒网格向上取整，
+   相位一直漂。
+2. **落后超过一个周期只补一次**（窗口被遮挡、机器卡一下之后不能爆发式补跑）。
 
-所以**节流在引擎侧**，不在宿主侧：
+另外，16ms 上限的 `frame_mark` 必须在**判定这一拍时**记，不能等渲染完成后用 `Instant::now()`
+记：渲染耗时会把 deadline 推到下一个 vsync 之后，60Hz 上限就会稳定退化成隔一拍出一次
+（约 30~35fps）。`content_due()` 现在是前置 `frame_due()` 通过后立刻 `frame_mark()`。
 
-```
-宿主每个 tick：更新几何（导出尺寸 / DPI）+ 从帧槽取最新一帧   ← 60Hz，很便宜
-引擎 pump_frame：schedule.frame_due() 到点才渲一帧并发布      ← 周期 = FrameRate
-引擎主循环：Auto 时容器声明变了 / 手动改设置时更新周期
-```
-
-`Auto` 的周期由 `core/schedule.rs::interval_for_source` 算（源间隔 × 0.95，夹在 16.7~50ms），
-`Fps30` / `Fps60` 直接取固定周期；机制是同一个文件里的 `Tick`。三件事不能改：
-
-1. **计划时间要累加**（`next += every`）。写成"从现实时刻重新起算"会从当前唤醒往上取整，
-   41.7ms 落在 16.7ms 的网格上永远变成 50ms —— 24fps 被压成 20fps。
-2. **落后太多只补一次**（窗口被遮挡、机器卡一下之后不能爆发式补跑）。
-
-3. **60Hz 输出要和宿主的取帧对齐**：周期等于宿主刷新周期时两个等周期时钟会拍频，所以
-   `pump_frame` 用上屏计数（`FrameSlot::painted`）做背压 + 相位伺服 —— 撞到"上一帧还在飞"就把
-   下一拍推后 3ms，但**照常发帧**（只是修正相位，不是等待；纯等待会一起卡在坏稳定点上）。
-
-都有测试：`cargo test --lib schedule`。
-
-宿主是 60Hz 的帧时钟，它**不判断节奏**，只负责把几何送过去、把最新一帧取走；渲不渲由引擎
-自己按节拍（+ 上屏计数的伺服）决定。这样三平台共用同一条出帧路径，也不会出现"宿主和引擎各排
-一次程"互相拍频。
+宿主只负责每帧报几何 + 取最新一帧，不判断节奏；出帧节奏完全在引擎侧。
 
 ## 6. 常见报错
 

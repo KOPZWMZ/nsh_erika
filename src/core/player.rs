@@ -59,18 +59,18 @@
 //! 想"片源变了才打开"就把 `open` 挂在片源信号的变化上 ——
 //! **别把 `open` 直接写在每次都会重跑的地方**(等于反复重开)。
 //!
-//! # 出帧:显示端敲门,上限 16ms(+ Android 内容帧序号)
+//! # 出帧:显示端敲门,引擎判
 //!
-//! 出帧的判据在引擎的 `content_due()`：**上限 16ms ≈ 62.5Hz**（所有平台，宿主把 vsync
-//! 换算成 `DisplayTick` 敲门），Android 再加一道**内容帧序号**
-//! （「媒体时间 ÷ 内容帧间隔」的整数商变没变 —— 那边弹幕是独立层）。
+//! 出帧的判据在引擎的 `content_due()`：**Linux / Windows** 是 16ms 上限（≈62.5Hz，引擎
+//! 合成弹幕）；**Android** 只按**内容帧序号**（「媒体时间 ÷ 内容帧间隔」的整数商变没变 ——
+//! 那边弹幕是独立层，视频跟片源节奏走就够了）。宿主把 vsync 换算成 `DisplayTick` 敲门。
 //! 宿主只负责**每显示帧敲一次门**（`ErikaCmd::DisplayTick`），不参与"要不要渲"这个决定:
 //!
 //! | 平台 | 门禁 | 宿主做的事 |
 //! |---|---|---|
 //! | Linux | 无(过了 16ms 上限就渲) | GTK tick 每 vsync 从帧槽取最新一帧 |
-//! | Windows | 帧槽上有 waker(有控件接货) | 引擎 publish 后 `redraw()` → `draw` 取货 |
-//! | Android | 窗口挂着 | 什么都不做(erika 直接画进 `ANativeWindow`) |
+//! | Windows | 有控件接货(`has_host`)；16ms 上限 | ticker 线程每 16ms 敲门并发现新帧后 `redraw()` → `draw` 取货 |
+//! | Android | 窗口挂着；按内容帧序号 | 什么都不做(erika 直接画进 `ANativeWindow`) |
 //!
 //! **没有人"要帧"**:`ViewSource` 上唯一的写入口是 [`set_canvas_size`](crate::video::ViewSource::set_canvas)
 //! (告诉引擎画布多大),读入口是 `frame_snapshot()`(取货)。

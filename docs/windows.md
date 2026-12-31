@@ -94,7 +94,6 @@ cargo run -p nsh-app-erika-demo-handle
 ```powershell
 $env:TEST_VIDEO   = "D:\media\video.mkv"
 $env:TEST_DANMAKU             = "D:\media\danmaku.json"   # 或者 "off" 不挂弹幕
-$env:NSH_ERIKA_TRACE = "1"
 $env:RUST_LOG        = "info"
 cargo run -p nsh-app-erika-demo-handle
 ```
@@ -115,14 +114,14 @@ cargo run -p nsh-app-erika-demo-handle
 | --- | --- | --- |
 | 1 | **硬解** | `{"event":"video_decoder_changed","activeBackend":"d3d11va","requestedBackend":"d3d11va"}` |
 | 2 | **出图面挂上** | `erika.video: attach 出图面 1920x1080 scale=1`（resize 时是 `resize`） |
-| 3 | **出帧节奏**（`NSH_ERIKA_TRACE=1`） | `tick ≈ paint ≈ frames`：无弹幕 ≈ 片源帧率，有弹幕 ≈ 60/s |
-| 4 | **暂停** | 日志**停住**（没有 tick 就没有请求，也不空转）；画面停在最后一帧 |
-| 5 | **暂停 + 拖进度条** | 画面立刻跟到新位置（一次交互换一次重绘） |
+| 3 | **出帧节奏** | `demo_handle` 底栏 / `frame_counters()`：`decoded` ≈ 片源帧率，`rendered` ≈ 62.5/s（ticker 固定 16ms；发现帧槽 generation 变了就 `redraw()` 让 `draw` 取货；16ms 上限兜底）；暂停时 `rendered` 不再涨 |
+| 4 | **暂停** | 画面停在最后一帧，解码停住 |
+| 5 | **暂停 + 拖进度条** | 画面立刻跟到新位置 |
 | 6 | **拖窗口 / 改 DPI** | 不闪黑、不拉伸，`resize 出图面 WxH` 出现 |
 | 7 | **退出** | `playback_engine_teardown` 之后线程全清（`ps`/任务管理器里没了） |
 
-三条核心探针的读法：`frames` = 引擎发布几帧、`paint` = 真正换上几次、`tick` = 控件被调几次。
-**三个数相等**说明"一帧一次重绘、没有浪费"。
+`frame_counters()` 三个数的读法：`decoded` = 真解出的新帧、`rendered` = 引擎出帧次数（含重复合成）、
+`presented` = 真正上屏次数（`wasted()` = 白渲）。它们都是单调递增，自己按秒差分。
 
 ---
 
@@ -134,7 +133,7 @@ cargo run -p nsh-app-erika-demo-handle
 | **输出钉死 SDR** | HDR 片源会被 tone-map 到 SDR |
 | 每帧新建纹理 + 每帧 `OpenSharedResource` | 分配器压力，靠上游池化解决 |
 | legacy `MISC_SHARED` 句柄没有 fence / keyed mutex | 所以生产者只能 `wait_for_gpu` 阻塞等完再交；换 `_NTHANDLE` + fence 才能追上 Linux 的品质（需要上游改） |
-| 出帧由**引擎**驱动（推模型） | 按 `FrameRate` 的节拍出帧，publish 之后 `redraw()` 叫醒控件。没有控件接货时帧节拍退到 60ms，只泵音频、不出帧 |
+| 出帧节奏 | ticker 线程固定每 16ms（≈62.5Hz）发 `DisplayTick`；引擎出帧只写帧槽，ticker 发现 generation 变化再 `redraw()` 让控件取货（不再由引擎发布时叫醒宿主）。弹幕由引擎合成。没有控件接货（`has_host` 为 false）时只泵音频、不出帧 |
 
 ---
 
@@ -143,8 +142,7 @@ cargo run -p nsh-app-erika-demo-handle
 | 现象 | 可能原因 | 处理 |
 | --- | --- | --- |
 | 完全没日志 | GUI 子系统吞了 stdout；或 `env_logger` 只有 error | 注释掉 `windows_subsystem` 那行；`RUST_LOG=info` |
-| 黑屏，`frames` 不涨 | 渲染器后端选错（wgpu 会把外部纹理拒掉，并让硬解降级成软解） | 看启动日志的 `activeBackend`：应该是 `d3d11va`，不是 `software` |
-| 只有第一帧，之后冻住 | 控件不再重绘（"推/拉"接错了） | 看 `tick` 是否停在 1：应该是"引擎发布 → 叫醒控件" |
-| `tick` 几千/s（CPU 空转） | 控件自己在 `draw` 里续帧 = 自激回路 | 应该由引擎泵驱动、控件只在有新帧时重绘 |
+| 黑屏，`rendered` 不涨 | 渲染器后端选错（wgpu 会把外部纹理拒掉，并让硬解降级成软解） | 看 `RUST_LOG=info` 里有没有 `attach 出图面` / `resize 出图面`；确认硬解不是 `software` |
+| 只有第一帧，之后冻住 | 没有控件接货（`has_host` 为 false）→ 引擎只泵音频不出帧 | 检查 `source` 绑定和控件是否还在；`frame_counters().rendered` 是否在涨 |
 | `OpenSharedResource 失败（…不在同一块 GPU？）` | 宿主和 erika 不在同一个 adapter | 混合显卡机器上强制同一个 GPU；这条会写进 `status.error` |
 | 麦克风/声音没有 | WASAPI 被独占 | 换默认输出设备 |

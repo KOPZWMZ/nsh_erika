@@ -4,12 +4,12 @@
 //! |---|---|---|
 //! | `progress` | 100ms | 进度采样（纯给 UI 读位置） |
 //! | `audio` | 50ms | 音频泵的兜底（没有画面时也在泵） |
-//! | `frame` | 16ms | **出帧上限**（≈62.5Hz） |
+//! | `frame` | 16ms | **出帧上限**（≈62.5Hz；只有 Linux / Windows 用） |
 //!
-//! 什么时候该渲一帧的**内容**判据不在这里（`engine.rs::content_due`）：Android 按内容帧
-//! 序号（那边弹幕是独立层，视频按内容节奏走就够），Linux / Windows 是引擎合成弹幕，只要
-//! 过了上限就出 —— 显示端按 vsync 敲门（120Hz 显示器就是每秒 120 次 `DisplayTick`），
-//! 上限（16ms）把它们拦住。
+//! 什么时候该渲一帧的判据不在这里（`engine.rs::content_due`）：Linux / Windows 是引擎合成
+//! 弹幕，只要过了 16ms 上限就出；Android 只按内容帧序号（那边弹幕是独立层，视频按内容节奏
+//! 走就够）—— 显示端按 vsync 敲门（120Hz 显示器就是每秒 120 次 `DisplayTick`），
+//! Linux / Windows 的上限（16ms）把它们拦住。
 //!
 //! ⚠️ 合成模式下弹幕速率 = 出帧速率。想要"视频按内容 + 弹幕 60"，用独立弹幕层。
 
@@ -23,7 +23,7 @@ const EARLY: Duration = Duration::from_millis(10); // 可以接受的提前量
 /// 50ms（20Hz）足够，也不需要和任何设置挂钩。
 pub const AUDIO: Duration = Duration::from_millis(50);
 
-/// 出帧上限（所有平台）：**16ms ≈ 62.5 帧/秒**（不是精确的 16.667ms/60 帧）。
+/// 出帧上限（Linux / Windows；Android 不用）：**16ms ≈ 62.5 帧/秒**（不是精确的 16.667ms/60 帧）。
 ///
 /// 显示端按 vsync 敲门 —— 120Hz 的显示器就是每秒 120 次 `DisplayTick`；这里把出帧夹住。
 ///
@@ -81,7 +81,7 @@ impl Schedule {
     pub(super) fn progress_advance(&mut self) {
         self.progress.mark()
     }
-    /// 到 16ms（≈62.5Hz）上限了没有。**不带自带的 [`EARLY`]** —— 那 10ms 是给 10Hz
+    /// 到 16ms（≈62.5Hz）上限了没有（Linux / Windows 用）。**不带自带的 [`EARLY`]** —— 那 10ms 是给 10Hz
     /// 采样用的，用在这儿 `8.33 + 10 > 16`，120Hz 的 tick 会全部通过；`FRAME_CAP` 自己
     /// 已经留了 0.67ms 的余量。
     pub(super) fn frame_due(&self) -> bool {

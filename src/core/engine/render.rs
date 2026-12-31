@@ -1,4 +1,5 @@
-//! 出帧:显示端敲门,上限 16ms(≈62.5Hz;Android 再加内容帧序号),门禁看"有没有人接"。
+//! 出帧:显示端敲门,`content_due()` 判（Linux / Windows 16ms 上限；Android 内容帧序号）,
+//! 门禁看"有没有人接"。
 //!
 //! 三个平台**同一条路**:宿主每显示帧敲 `DisplayTick` → `content_due()` 判到点 → 过门禁
 //! → 渲一帧 → 发布进帧槽。
@@ -7,13 +8,13 @@
 //! | | 怎么导出这一帧 | 门禁 |
 //! |---|---|---|
 //! | Linux | `export_frame_dmabuf`(线性 dma-buf) | 无 —— 过了 16ms 上限就渲 |
-//! | Windows | `ensure_win_surface` + `render_tick`(`MISC_SHARED` 快照) | 有控件接货(`has_waker`) |
+//! | Windows | `ensure_win_surface` + `render_tick`(`MISC_SHARED` 快照) | 有控件接货(`has_host`) |
 //! | Android | `render_tick` 直画 `ANativeWindow` | 窗口挂着(`surface_metrics`) |
 //!
 //! **没有人"要帧"**:宿主(GTK tick / NSH 的 `draw` / Choreographer)只负责**每显示帧敲一次门**
-//! (`ErikaCmd::DisplayTick`)。要不要渲由引擎的 `content_due()` 判:**上限 16ms**(≈62.5Hz,
-//! 所有平台;120Hz 的显示器也拦在 60 出头);Android 再加一道**内容帧序号**(那边弹幕是独立层,
-//! 视频按内容节奏走就够) —— Linux / Windows 是引擎合成弹幕,过了上限就出。
+//! (`ErikaCmd::DisplayTick`)。要不要渲由引擎的 `content_due()` 判: Linux / Windows 过 16ms
+//! 上限(≈62.5Hz)就出(引擎合成弹幕); Android 只按**内容帧序号**(那边弹幕是独立层,
+//! 视频按内容节奏走就够)。
 //!
 //! 顺带:`export_frame_dmabuf` / `render_tick` 同时也是**音频消费泵**,所以"帧节拍"
 //! 就是"音频节拍" —— 没有独立的音频节拍了。
@@ -78,30 +79,8 @@ impl ErikaEngine {
 
     /// 出帧一次（由 `run` 在 `DisplayTick` 且 `content_due()` 为真时调用）。
     ///
-    /// # 这是一台「相位伺服」，不是「等待」
-    ///
-    /// `FrameSlots::painted` 只在**宿主真的把新帧换到屏幕上**时才 +1（控件 tick / `draw` 里
-    /// 调 `mark_taken`）。所以 `painted == painted_at_publish` 的含义是
-    /// **上一帧还在飞、宿主还没接住**。
-    ///
-    /// 撞到这个状态时这里**不等待、也不跳过**，而是：
-    ///
-    /// 1. `frame_backoff()` 把下一拍往后推一点点（`NUDGE`）；
-    /// 2. **照常** `frame_advance()` + `render_now()`，也就是照常发一帧。
-    ///
-    /// 每命中一次就把相位往后挪 `NUDGE`，几拍之后发布时刻自然滑到「紧跟宿主取帧之后」，
-    /// 于是呈现和 vsync 对齐，不再拍频。这是把一个"跟两个等周期时钟较劲"的问题
-    /// 变成一个闭环控制问题 —— 有偏差就修，而不是靠算得准。
-    ///
-    /// ⚠️ 千万别把它"优化"成 `return None` 等取走：
-    ///
-    /// - 会**失去修正能力**：纯等待只是跟随宿主的节奏，一旦宿主落进"合成器慢一拍"的
-    ///   坏稳定点，引擎会跟着一起卡住（实测切帧率后永久不回，只有 seek 偶尔能碰回来）；
-    /// - 曾经真的**死锁**过：那时 `mark_taken` 的上报是边沿触发的（只有代数变化才报），
-    ///   引擎一停发就再也收不到回报。现在改成按"真的换了新帧"计数（电平上报已废弃），
-    ///   但"照常发布"依然是不死锁的最后一道保险。
-    ///
-    /// 实测数据与判据见 `dev_doc/frame-pacing.md`。
+    /// 没人能接帧（控件没了 / Android 窗口摘了 / Windows 没有控件接货）时不导出，只泵一次音频；
+    /// 出帧节拍由 `content_due()` / `Schedule` 决定，这里不再做相位伺服。
     pub(super) fn pump_frame(&mut self) -> Option<String> {
         if !self.can_show() {
             // 没人能接这一帧（藏起来 / 控件没了 / Android 窗口摘了）：

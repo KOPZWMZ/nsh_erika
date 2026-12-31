@@ -5,9 +5,10 @@
 控制面有两条路：句柄方法（全能力），或者画面元素自己的 props（`src` / `playing` /
 `volume` / `muted` / `rate`，引擎由组件建、也由组件销毁）。
 
-出帧是**引擎自驱**的（推模型）：宿主每显示帧敲一次门（`DisplayTick`），引擎自己判该不该渲
-（**上限 16ms ≈ 62.5Hz**；Android 另加一道内容帧序号），宿主只负责把最新一帧取走画上去 ——
-没有"宿主来要帧"这一步。
+出帧是**宿主敲 vsync、引擎定节奏**：宿主每显示帧发一次 `DisplayTick`，引擎的 `content_due()`
+决定这一拍能不能渲 —— **Linux / Windows 走 16ms 上限（≈62.5Hz，合成弹幕需要）**，
+**Android 只按内容帧序号**（视频跟片源帧率，弹幕走独立层按显示帧画）。宿主只负责把最新
+一帧取走画上去。
 
 谁负责关机只有一条规则：**引擎归组件**。组件创建或认领引擎，卸载即销毁 ——
 页面拿到的句柄只有"使用权"（见「生命周期与线程」）。
@@ -180,11 +181,12 @@ player.set_upscaler(LumaUpscalerMode::Off); // 超分（见下面「超分」）
 - 这些方法**都是立即返回**的：命令进引擎的队列，引擎在自己的线程里处理。
 - `open` 换片时旧画面会被作废（帧槽清空），控件下一帧自己撤掉上一张图。
 - `stop()` 之后 `play()` 可以直接续上：媒体没关，不需要重新 `open`。
-- **出帧节奏**没有可调项：所有平台都按 vsync 敲门，引擎**最多 16ms 一帧（≈62.5Hz）**（120Hz 的
-  显示器也拦在 60 出头；留 0.67ms 余量是为了 vsync 抖动不掉帧）。Android 另有一道
-  **内容帧序号**（那边弹幕是独立层，视频按内容帧率走就够）；Linux / Windows 是**引擎合成
-  弹幕**，过了上限就出。合成模式下**弹幕帧率 = 出帧帧率**；
-  要"视频按内容 + 弹幕 60"得用独立弹幕层 `danmaku_layer`。
+- **出帧节奏**没有可调项：宿主每显示帧发 `DisplayTick`，引擎自己判该不该渲：
+  - **Linux / Windows**：16ms 上限（≈62.5Hz；留 0.67ms 余量防 vsync 抖动）。这两边弹幕由
+    引擎合成，所以通常会每个显示帧出一帧；
+  - **Android**：按内容帧序号（视频跟片源帧率走；弹幕用独立弹幕层 `danmaku_overlay` 由宿主
+    按显示帧画）。
+  合成模式下**弹幕帧率 = 出帧帧率**；要"视频按内容 + 弹幕 60"用独立弹幕层。
 - **没有媒体时 `play` / `pause` / `seek` / `stop` 全是安全的 no-op**（不报错）：
   没有片源只是"还没有东西可做"，不是失败。`status.error` 只装真正的失败
   （`open` 失败、解码 / 音频错误、出帧路径不可用）—— 否则组件挂载时那条声明式意图
@@ -308,8 +310,9 @@ danmaku.clear();
 let snapshot = danmaku.state();                  // 面板初始值：轨道、paint/text/placement/density/filter
 ```
 
-- 弹幕**和视频在同一张纹理**里（erika 渲染时合成），所以出帧频率 = max(视频帧率, 弹幕平滑度)，
-  上限 16ms 一帧（见「控制」里的出帧节奏）。
+- 弹幕有两种画法：**引擎合成**（Linux / Windows 默认，画进视频纹理，帧率跟出帧节奏）和
+  **独立弹幕层** `danmaku_overlay(player)`（Android 默认；引擎只算布局，宿主 Canvas 按显示帧画，
+  所以可以"视频按内容帧率 + 弹幕按显示帧"）。两者别同时开。
 - 样式配置读 `danmaku::DanmakuSnapshot` 的**类型化视图**（`paint`/`text`/`placement`/`density`/
   `filter`）当初始值，别用 `default()`，否则会冲掉用户上次的设置。
 - 类型都在 `nsh_erika::danmaku::` 下（`DanmakuPaint` / `DanmakuText` / `DanmakuPlacement` /
@@ -459,7 +462,7 @@ owner。所以：**卸载 = 关机**（摘表 + `engine.stop()`）；没人认�
 |---|---|---|---|
 | 出帧 | erika 导出线性 dma-buf，GDK 直接当纹理 | erika 发布 `MISC_SHARED` 快照，`OpenSharedResource` → D2D bitmap | erika 自建 Vulkan swapchain，直接画进 `ANativeWindow` |
 | 每帧额外成本 | 无（池化 3 张，隐式 fence） | 一次 `CopyResource` + 一次 GPU 同步等待 | 无（宿主拿不到帧，也没有回读） |
-| 谁驱动出帧 | 引擎自驱；GTK frame clock 只从帧槽取最新一帧 | 引擎自驱；publish 之后**叫醒**控件重绘 | 引擎自驱；erika 直接提交，宿主什么都不做 |
+| 出帧节奏 | 宿主 GTK frame clock 发 `DisplayTick`；引擎 `content_due()` 按 16ms 上限（≈60/s） | ticker 线程固定每 16ms 发 `DisplayTick`；发现帧槽 generation 变了再 `redraw()` 让控件取货；16ms 上限；无控件接货只泵音频、不出帧 | 宿主发 `DisplayTick`；只按内容帧序号（视频跟片源帧率）；独立弹幕层由宿主按显示帧画 |
 | 暂停时 | 不发布新帧，控件继续显示上一张 | 没有 publish 就没有重绘 | 同上 |
 | 后端 | `WgpuFallback`（Vulkan） | `PlatformNative`（D3D11） | Wgpu（Vulkan swapchain） |
 | 硬解 | VA-API 直通 | D3D11VA | 未实测 |
@@ -474,9 +477,11 @@ owner。所以：**卸载 = 关机**（摘表 + `engine.stop()`）；没人认�
 | Windows 每帧一次 `CopyResource` + 一次 GPU 同步等待 | 4K 高帧率时的成本大头 | 上游 legacy `MISC_SHARED` 句柄没有 fence/keystate 原语，生产者只能等完再交 |
 | Windows 输出钉死 SDR | HDR 片源会被 tone-map | 想保留 HDR 要上游动渲染管线 |
 | Android HDR 只在建视图时探一次 | 系统里改 HDR 开关 / 换显示器要重新 attach（页面重挂、窗口变化）才生效 | 没有 DisplayListener；`set_output_headroom` 也还没接（`Auto`→HDR10 用不到它） |
+| 老版本 Android 的 HDR | Android 12/13/14 目前还不兼容 HDR，会自动回退 SDR | 修复已完成，需等上游更新后才能发版 |
 | Windows 每帧新纹理 + 每帧 `OpenSharedResource` | 分配器压力 | 由上游池化解决 |
 | Linux 需要两个**补丁前置**（wgpu-hal、libass） | 外部消费者必须自己备 | 见 [linux.md](linux.md)，一步脚本 |
-| 弹幕与视频同在一张纹理 | 出帧频率 = max(视频帧率, 弹幕平滑度) | 弹幕流畅时视频会重复合成；分层导出要上游改动 |
-| 4K 高帧率未实测 | — | 这是唯一可能改动路线的未知数 |
+| 引擎合成模式下弹幕与视频同一张纹理 | 出帧频率 = max(视频帧率, 弹幕平滑度) | 用独立弹幕层 `danmaku_overlay` 可解耦（Android 默认；Linux / Windows 也能用）；分层导出要上游改动 |
+| Linux / Windows 4K 高帧率未实测 | — | 成本主要在导出 / 合成 |
 | Android 没有帧载荷 | 宿主侧拿不到像素（截图 / 自绘彩色内容请走宿主 Canvas） | erika 直接画 `ANativeWindow`；`frame_counters()` 照样有值 |
-| 出帧尺寸上限 1920×1080 | 更大的窗口按比例缩到线上 | 线性 dma-buf 的导出成本随像素数走 |
+| 出帧尺寸不封顶 | 4K 画布按 4K 出帧（不再缩到 1920×1080） | 导出/合成成本随像素数走 |
+| Android 4K HDR 60Hz | HDR 源 + 字幕或引擎合成弹幕会走 HDR10 linear composition（FP16 中间层 + encode pass），4K 下可能吃不满 60Hz；SDR 色调映射每拍多一次全屏 blit | dev 实测 4K24 HDR + 字幕约 46~54 tick/s |

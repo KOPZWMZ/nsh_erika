@@ -234,7 +234,7 @@ pub struct FrameCounters {
 impl FrameCounters {
     /// 渲了但没上屏的帧数（被帧槽合并 / 宿主没接住）。
     ///
-    /// 持续 > 0 说明引擎发的比宿主接的快：要么伺服在推后相位，要么合成预算不够。
+    /// 持续 > 0 说明引擎发的比宿主接的快：宿主没接住，或合成 / 呈现预算不够。
     pub fn wasted(&self) -> u64 {
         self.rendered.saturating_sub(self.presented)
     }

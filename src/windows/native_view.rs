@@ -6,13 +6,13 @@
 //! |---|---|---|
 //! | 宿主给什么 | 交一个 `gtk::Widget` 上去 | 每帧调 `draw(&ID2D1DeviceContext, size)` |
 //! | 一帧从哪来 | erika 导出线性 dma-buf | erika 发布 `MISC_SHARED` 快照 |
-//! | 怎么上屏 | `GdkDmabufTexture` 贴到 `gtk::Picture` | `OpenSharedResource` → `CreateBitmapFromDxgiSurface` → `DrawBitmap` |
+//! | 怎么上屏 | `GdkDmabufTexture` 贴到 `ErikaSurface`（自定义 GtkWidget） | `OpenSharedResource` → `CreateBitmapFromDxgiSurface` → `DrawBitmap` |
 //! | 谁驱动 | GTK frame clock 的 tick（**只取货**） | ticker 线程每 16ms 发 `display_tick`，发现帧槽 generation 变化后 `redraw()`；出不出由引擎 `content_due()` 判 |
 //!
 //! ## 一帧的路径
 //!
 //! ```text
-//! 引擎线程（自驱，按 schedule 的帧节拍）：
+//! 引擎线程（DisplayTick → content_due）：
 //!  render_tick → 发布 MISC_SHARED 快照（只写帧槽，不叫醒宿主）
 //! ticker 线程（每 16ms）：display_tick → 发现 generation 变化 → ctx.redraw()
 //!                                                                        ↓
@@ -23,7 +23,7 @@
 //!  │                                       → IDXGISurface → CreateBitmapFromDxgiSurface）
 //!  └ DrawBitmap 到控件中间（letterbox 由我们自己留边）
 //!
-//! 没有周期性时钟：没人叫就不画，画完就停（暂停 = 零重绘）。
+//! 控件只在有 `source` 时起 tick 线程；暂停时引擎不发布新快照，不触发 `redraw`（零重绘）。
 //! ```
 //!
 //! ## 为什么这么绕

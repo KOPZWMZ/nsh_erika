@@ -263,8 +263,8 @@ impl ErikaEngine {
     /// 可见性信号的成本，而且视频播放器最小化通常正是要听声音。藏起来之后引擎仍然
     /// 按 `AUDIO_MARGIN` 泵音频（见 `pump_frame` 的 else 分支）。
     ///
-    /// **节奏不在这里**：多久渲一次由 `schedule.frame_due()` + 消费背压共同决定
-    /// （见 `pump_frame` 的文档）。
+    /// **节奏不在这里**：多久渲一次由 `content_due()` 决定（Linux / Windows 16ms 上限；
+    /// Android 内容帧序号）。
     fn can_show(&self) -> bool {
         #[cfg(target_os = "windows")]
         if !self.frames.has_host() {
@@ -277,14 +277,16 @@ impl ErikaEngine {
         true
     }
 
-    /// 该渲一帧了没有。两道判据：
+    /// 该渲一帧了没有，按平台：
     ///
-    /// 1. **出帧上限**（所有平台，`schedule::FRAME_CAP` = 16ms ≈ 62.5Hz）：显示端按 vsync
-    ///    敲门 —— 120Hz 的显示器就是每秒 120 次 `DisplayTick`；`schedule` 的 `frame` 节拍拦住它们。
-    /// 2. **内容帧序号**，只有 Android 用（那边的弹幕是独立层，宿主按显示帧自己画，
-    ///    视频按内容的节奏走就够）。Linux / Windows 是**引擎合成弹幕**，过了第 1 条就出。
+    /// - **Linux / Windows**：过了 `schedule::FRAME_CAP` 的 16ms 上限（≈62.5Hz）就出
+    ///   （引擎合成弹幕，需要每个显示帧出帧）。`frame_mark()` 必须在**判定时**记，不能等渲染
+    ///   完成再用 `Instant::now()` 记 —— 渲染耗时会把 deadline 推到下一个 vsync 之后，60Hz 上限
+    ///   会稳定退化成隔一拍出一次（约 30~35fps）。
+    /// - **Android**：只按**内容帧序号**（弹幕是独立层，宿主按显示帧自己画，视频按内容节奏
+    ///   走就够）。
     ///
-    /// 内容判据的做法：把媒体时间切成 `frame_period()` 一格一格的"内容帧区间"，
+    /// 内容判据的做法（Android）：把媒体时间切成 `frame_period()` 一格一格的"内容帧区间"，
     /// `index = media / every`；**每个 index 只交一帧**，而且要等媒体时间越过
     /// `index × every + 余量` 才交（保证那一帧已被解码器交出来，避免 erika `Wait` 出重复帧）。
     ///

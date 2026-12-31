@@ -34,11 +34,10 @@
 
 ### 变更
 
-- **出帧上限**：所有平台都按 vsync 敲门（`DisplayTick`），引擎**最多 16ms 一帧（≈62.5Hz）**
-  （120Hz 的显示器也一样；`schedule::FRAME_CAP` 相位累加的节拍，留 0.67ms 余量防 vsync 抖动）。
-  **Android** 另有一道内容帧序号（那边的弹幕是独立层，视频按内容帧率走就够）；
-  **Linux / Windows** 是引擎合成弹幕，过了上限就出 —— Windows 之前误按内容帧率走
-  （弹幕只有 24fps），一并修了。
+- **出帧节奏**：所有平台都由宿主按 vsync 敲门（`DisplayTick`），出不出由引擎 `content_due()` 判：
+  **Linux / Windows** 过 16ms 上限（≈62.5Hz；`schedule::FRAME_CAP` 相位累加，留 0.67ms 余量防
+  vsync 抖动）就出（引擎合成弹幕）；**Android** 只按内容帧序号（那边弹幕是独立层，视频按
+  内容帧率走就够）。Windows 之前误按内容帧率走（弹幕只有 24fps），一并修了。
 - 清掉 `docs/api.md` 里过时的 `FrameRate` / `set_frame_rate` / `frame_rate` 描述
   （那个 API 早前就删了）。
 - `FrameCounters` 从 `escape-hatch` 的 `video` 模块移到常驻的 `state`
@@ -55,7 +54,24 @@
   `hybrid_composition_required`），组成 `SurfaceOutputCapabilities` 随 `attach_surface` 交给
   erika（`WgpuSurfaceHandle::with_output_capabilities`）。HDR 源 + HDR10 屏 + `SurfaceView`
   才升 HDR10 PQ，其余回落 SDR 并记 `fallback_reason`。还没有 DisplayListener（系统里改 HDR
-  开关要重挂页面才生效）。
+  开关要重挂页面才生效）。**老版本 Android（12/13/14）目前还不兼容 HDR，会自动回退 SDR；
+  修复已完成，需等上游更新后才能发版。**
+
+### 修复
+
+- **出帧上限的相位**：`frame_mark()` 从渲染完成后移到 `content_due()` 判定通过时（Linux /
+  Windows 的 16ms 上限）—— 渲染耗时不再把 deadline 推到下一个 vsync 之后，否则 60Hz 上限会
+  稳定退化成隔一拍出一次（约 30~35fps）。
+- **Windows 帧时钟**：试过 `DwmFlush()` 对齐 DWM 合成帧 / 16.667ms 定时器，实测在 Windows 上
+  反而更不稳定，最终保持固定 16ms（≈62.5Hz）的 ticker。引擎发布不再通过 waker 叫醒宿主
+  （去掉 `FrameSlot` 的 `set_host_waker` / `wake_host`），改由 ticker 每拍检查帧槽
+  generation、有新帧才 `redraw()`（和 Linux 的 `display_tick` + `frame_snapshot` 同模型）。
+
+### 文档
+
+- README / `docs/api.md` / `docs/linux.md` / `docs/windows.md` / `examples/README.md` 同步 0.4 的
+  出帧模型（`DisplayTick` + `content_due()`）、独立弹幕层 `danmaku_overlay`、HDR / 超分 /
+  比例导出、`state::FrameCounters`，删掉已移除的 `FrameRate` / `NSH_ERIKA_TRACE` 等描述。
 
 ## [0.3.3] - 2026-12-09
 
