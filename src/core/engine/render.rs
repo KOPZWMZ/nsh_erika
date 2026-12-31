@@ -23,10 +23,10 @@
 //! **一次真 seek**(退关键帧 + preroll + flush 音频环,实测 200–300ms、丢几十帧)。
 //! 窗口可见性抖动时它和"要不要出帧"互相触发,就是连续爆音。
 //!
-//! 失败时把文案写进状态（`ErikaStatus::error`）并**之后不再尝试**（`video_unavailable`），
-//! 上一张继续显示。**要不要换别的播放实现由调用者决定** —— 这个库只负责上报。
-//! Android 的窗口挂载失败是例外（转屏 / 窗口重建期间是瞬时错误）：只警告，
-//! 不锁死出帧路径，等下一次 `surfaceCreated` / `surfaceChanged` 重试。
+//! 失败时把文案写进状态（`ErikaStatus::error`）并发 `ErikaEvent::Error`，**不锁死出帧路径** ——
+//! 下一拍照样会重试（瞬时失败可能自己恢复），上一张继续显示。**要不要换别的播放实现由调用者
+//! 决定** —— 这个库只负责上报。Android 的窗口挂载失败只警告（转屏 / 窗口重建期间是瞬时错误），
+//! 等下一次 `surfaceCreated` / `surfaceChanged` 重试。
 #[cfg(target_os = "android")]
 use actor_lite::ActorContext;
 
@@ -51,13 +51,11 @@ impl ErikaEngine {
                 match self.attach_android_surface(window, size, scale, caps) {
                     // 第一次挂上就出一帧：不要等下一个 `DisplayTick`（最坏一帧黑屏）。
                     Ok(()) => {
-                        self.video_unavailable = false;
                         if let Some(reason) = self.pump_frame() {
                             self.fail(ctx, reason);
                         }
                     }
-                    // 转屏 / 窗口重建期间旧窗口可能瞬时失效：不 latch `video_unavailable`，
-                    // 记一行日志等下一次 Surface 重建。
+                    // 转屏 / 窗口重建期间旧窗口可能瞬时失效：记一行日志等下一次 Surface 重建。
                     Err(reason) => {
                         log::warn!(
                             "nsh-erika: Android 出图面挂载失败（等待下一次 Surface 重建）: {reason}"
@@ -145,9 +143,8 @@ impl ErikaEngine {
                 None
             }
             Ok(None) => None, // 暂停/无新帧：保留上一张
-            // 没有兜底路径：记下来，之后不再尝试导出，
-            // 由调用者决定怎么办（这个库只上报）。
-            Err(e) => self.latch_video_unavailable(format!("dma-buf 导出失败: {e}")),
+            // 没有兜底路径：只上报错误，不锁死 —— 下一拍还会重试。
+            Err(e) => Some(format!("dma-buf 导出失败: {e}")),
         }
         // Windows：没有 `export_frame_dmabuf` 那种"交出一帧"的接口（d3d11 不实现
         // `export_frame_texture`），走 erika 给 Flutter 准备的那条出口：attach 一次
@@ -156,7 +153,7 @@ impl ErikaEngine {
         #[cfg(target_os = "windows")]
         {
             if let Some(reason) = self.ensure_win_surface(width, height, scale) {
-                return self.latch_video_unavailable(reason);
+                return Some(reason);
             }
             let time = self.presenter.media_time().as_secs_f64();
             match self.presenter.render_tick(time) {

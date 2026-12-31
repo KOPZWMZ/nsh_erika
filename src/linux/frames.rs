@@ -80,8 +80,7 @@ impl FrameBinder {
         // HiDPI 变化时，widget 尺寸可能不变，但导出尺寸已经变了。
         let cache_size = Rc::new(Cell::new((0u32, 0u32)));
 
-        // 导入失败之后**不再尝试**（没有兜底路径，重试只会每帧白建一次纹理）：
-        // 置上就等于"这条路死了"，同时也就等于"只报一次"。
+        // 导入失败只上报一次：没有兜底路径，之后每帧还会重试导入，但不再重复通知引擎。
         let import_failed = Rc::new(Cell::new(false));
 
         // tick 回调每帧写这个槽，widget 的 `snapshot` 读它。

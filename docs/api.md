@@ -46,9 +46,9 @@ view()
 | 弹幕：句柄 + 快照 + 五组样式 | `nsh_erika::danmaku::*` |
 | 字幕：句柄 + 快照 + 外观 / 版面 / 延迟 | `nsh_erika::subtitle::*` |
 | 轨道：列表 / 选择 / 外挂字幕 | `nsh_erika::tracks::*` |
-| 状态快照 `ErikaStatus` / `ErikaProgress` | `nsh_erika::state::*` |
+| 状态快照 `ErikaStatus` / `ErikaProgress` / `FrameCounters` | `nsh_erika::state::*` |
 | **句柄侧**事件 `ErikaEvent` + 三个 Listener | `nsh_erika::events::*` |
-| 会话 / 帧（只有自写控件才用） | `nsh_erika::video::*` ← **需要 `escape-hatch` feature** |
+| 会话 / 帧（只有自写控件才用） | `nsh_erika::video::{ViewSource, FrameImage, CanvasSize}` ← **需要 `escape-hatch` feature** |
 | **其它一切上游类型** | `nsh_erika::erika::…`（全量兜底） |
 
 ⚠️ 上游类型**只从 `nsh_erika::erika` 拿**，别在 `Cargo.toml` 里再直接依赖 liberika：
@@ -72,7 +72,7 @@ nsh-erika = { path = "…", features = ["escape-hatch"] }
 |---|---|
 | `ErikaSession`（**根**上） | 自己建引擎、自己负责关机：`ErikaSession::create()` → `session.player()` 借一个**无票**句柄。集成测试 / 无头脚本 / 出帧自检用它 |
 | `ErikaPlayer::view()` | 帧源本体（`ViewSource`）：`set_canvas_size` + `frame_snapshot` + `frame_counters`，自写控件或出帧自检用。宿主每帧只做两件事 —— 报画布尺寸、取最新一帧；**节奏由引擎自己掌握** |
-| `video::{FrameImage, CanvasSize, FrameCounters}`（外加平台的 `DmabufFrame` / `SharedTexture`） | 上面那条路的载荷类型 |
+| `video::{FrameImage, CanvasSize}`（外加平台的 `DmabufFrame` / `SharedTexture`） | 上面那条路的载荷类型 |
 | `ErikaPlayer::call()` / `call_with()` | 在引擎线程上跑 presenter 独有能力：超分 / HDR / 截图 / HUD，以及还没封装的上游 getter |
 | `ErikaPlayer::raw()` | 裸 `erika::Player`。⚠️ 它的**写方法全部绕过 presenter 的音频协调**（实测：直连 `set_playback_rate` 画面变快声音不变）—— 只用来读 |
 | `danmaku::ErikaDanmaku::update_config()` / `danmaku::DanmakuLayoutConfig` | 上游**整包**样式的写侧（24 字段）。未成组的字段（`scroll_duration_seconds` / `custom_font_face_index` …）只能走它；日常改样式用五组类型化视图。**读**整包也走逃生舱：`player.call_with(\|p\| p.danmaku_config().cloned())` —— 快照里不再放第二份 |
@@ -271,7 +271,7 @@ erika_video().src(uri).command(move || command.get())
 | `status()` | `state::ErikaStatus`：音量 / 静音 / 弹幕字幕配置 / `error` | 引擎（**命令侧快照**） |
 | `volume()` / `is_muted()` | `status()` 里那两个字段的便捷读法（音量是 **f32**，比较用容差） | 同上 |
 | `last_error()` | `status().error` 的快捷方式 | 同上 |
-| `frame_counters()` | `video::FrameCounters`：`decoded`（真解出的帧）/ `rendered`（引擎出帧次数）/ `presented`（真上屏次数）+ `wasted()`。**单调递增不清零**，速率自己差分 | 引擎 |
+| `frame_counters()` | `state::FrameCounters`：`decoded`（真解出的帧）/ `rendered`（引擎出帧次数）/ `presented`（真上屏次数）+ `wasted()`。**单调递增不清零**，速率自己差分；常驻导出，不需要 `escape-hatch` | 引擎 |
 | `video_size()` | 视频原始宽高（宿主按比例摆画面用；Android 必须用） | 直连 |
 | `canvas_size()` | 画布/导出尺寸（物理像素，决定出帧分辨率与字幕排版视口）；`None` = 还没算出来 / Android 没有导出几何 | 共享几何 |
 | `canvas_aspect()` | 当前画布比例（`CanvasAspect`，默认 `Source` = 跟片源；读共享几何，最多滞后一条命令。Android 恒为 `Source`） | 引擎 |
@@ -405,8 +405,9 @@ player.set_upscaler(LumaUpscalerMode::ArtCnnC4F16);   // 立即返回
 宿主 device 不兼容…）：
 
 1. 原因写进 `player.status().error`；
-2. 之后**不再尝试**（一次失败就 latch，不会每帧重试刷屏）；
-3. 上一张画面继续显示，音频照旧由帧节拍喂（门禁挡住的只是"导出/发布"这一步）。
+2. 同时发出 `ErikaEvent::Error`；**不会锁死出帧路径**，下一拍还会继续尝试（瞬时问题可能自行恢复）。
+   如果每次都失败，会反复设置同一个 error / 反复发 Error 事件，调用方可以据此停止或换实现；
+3. 上一张画面继续显示，音频照旧由帧节拍喂。
 
 要不要换别的实现、要不要提示用户、要不要整页换掉，**是调用者的事** —— 库不知道宿主还有没有
 别的播放器可用。所以给用户看的界面里最好把 `status.error` 显示出来（示例的状态行就是这么做的）。

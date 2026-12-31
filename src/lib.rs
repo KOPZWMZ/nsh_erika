@@ -76,8 +76,9 @@
 //! 音频、也不计入渲染帧）。宿主导不进来就没有画面。
 //!
 //! 导出 / 导入 / 拿不到共享纹理时，原因会写进 [`ErikaStatus::error`](crate::state::ErikaStatus)（`player.status().error` /
-//! [`ErikaPlayer::last_error`]）并且**之后不再尝试**。这个库只负责**上报** —— 要不要换实现、
-//! 换哪个、怎么提示用户，都由调用者决定（它不知道宿主还有没有别的播放器可用）。
+//! [`ErikaPlayer::last_error`]）并发 [`ErikaEvent::Error`](crate::events::ErikaEvent::Error)。
+//! 引擎**不会锁死出帧路径**：下一拍照样会继续尝试（瞬时问题可能自行恢复）；要不要停、换实现、
+//! 怎么提示用户，都由调用者决定（它不知道宿主还有没有别的播放器可用）。
 //! `ErikaPlayer::new()` 本身就失败时是同步 `Err`，那时压根别建控件。
 //!
 //! ## 两种用法
@@ -229,9 +230,11 @@ pub mod tracks {
     pub use ::erika::{ChapterInfo, TrackInfo, TrackKind, TrackSelection};
 }
 
-/// 状态的两个快照：`ErikaStatus`（命令侧）与 `ErikaProgress`（10Hz 进度）。
+/// 状态快照：`ErikaStatus`（命令侧）、`ErikaProgress`（10Hz 进度）和
+/// `FrameCounters`（解码 / 出帧 / 上屏计数，单调递增）。
 pub mod state {
     pub use crate::core::player::{ErikaProgress, ErikaStatus};
+    pub use crate::core::source::FrameCounters;
     pub use ::erika::TrackSelection;
 }
 
@@ -293,7 +296,7 @@ pub mod events {
 /// [`ErikaVideo`]。
 #[cfg(feature = "escape-hatch")]
 pub mod video {
-    pub use crate::core::source::{CanvasSize, FrameCounters, FrameImage, ViewSource};
+    pub use crate::core::source::{CanvasSize, FrameImage, ViewSource};
     #[cfg(target_os = "windows")]
     pub use crate::windows::frame::SharedTexture;
     #[cfg(target_os = "linux")]

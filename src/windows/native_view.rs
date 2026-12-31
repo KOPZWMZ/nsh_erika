@@ -389,7 +389,7 @@ impl ErikaView {
 
     /// 记一次失败：日志一次 + **上报引擎**。
     ///
-    /// 上报很关键：引擎 latch 之后写进 `ErikaStatus::error`，调用者据此知道"这个控件不会出画了"。
+    /// 上报很关键：引擎写进 `ErikaStatus::error` 并发 Error 事件，调用者据此知道出画失败。
     /// 不报的话（之前就是这样）调用者什么都看不到，而且我们会每帧默默重试 OpenSharedResource。
     fn fail_once(&self, flag: &Cell<bool>, message: &str) {
         if !flag.replace(true) {

@@ -69,11 +69,12 @@ pub(crate) enum ErikaCmd {
     /// 渲染握手:动的是引擎自己的出帧路径和帧槽,和媒体无关。
     #[cfg(target_os = "android")]
     Canvas(CanvasCmd),
-    /// 控件侧判断本机从此不出帧：导入 dma-buf 失败（Linux）、拿不到共享纹理（Windows）……
+    /// 控件侧上报出帧路径故障：导入 dma-buf 失败（Linux）、拿不到共享纹理（Windows）……
     ///
     /// 从适配层发回来的信号 —— 引擎不知道也不区分"导出坏了"还是"导入坏了"：
-    /// 对它来说都是"这台机器没有可用的出帧路径"，于是 latch 一次、写进 `status.error`。
-    /// **怎么处理是调用者的事**（这个库不假设宿主有别的播放实现）。
+    /// 对它来说都是"这台机器没有可用的出帧路径"，于是写进 `status.error` 并发 Error 事件；
+    /// **不锁死出帧路径**，下一拍照样会重试。**怎么处理是调用者的事**（这个库不假设宿主
+    /// 有别的播放实现）。
     VideoUnavailable(String),
     /// presenter 独有、还没封的能力(超分、HDR headroom、HUD、截图、轨道章节…)。
     ///

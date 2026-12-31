@@ -61,13 +61,6 @@ pub(crate) struct ErikaEngine {
     /// 其余（含 `PositionChanged`）直接丢。
     player_events: Receiver<PlayerEvent>,
 
-    /// 本机**没有可用的出帧路径**（导出失败或控件侧导入失败）。
-    ///
-    /// 一次置上、不再清除（换片也不清：这是机器能力，不是媒体状态，见 `playback.rs::open`）。
-    /// 它同时**就是门卫**：置上之后 `pump_frame` 不再调导出，所以不会重复失败、
-    /// 也就不需要额外的"已报告"标记。原因只进日志和 `error`，不留在字段里。
-    video_unavailable: bool,
-
     schedule: Schedule,
     /// Windows：presenter 上当前挂着的出图面尺寸 `(宽, 高, DPI 缩放)`。
     ///
@@ -131,7 +124,6 @@ impl ErikaEngine {
             canvas,
             error: None,
             player_events,
-            video_unavailable: false,
             source_interval: None,
             content_index: None,
             #[cfg(not(target_os = "android"))]
@@ -161,12 +153,10 @@ impl ErikaEngine {
             ErikaCmd::Subtitle(c) => self.on_subtitle(c, ctx),
             #[cfg(feature = "escape-hatch")]
             ErikaCmd::Call(job) => job(&mut self.presenter), // 逃生舱:不代捕错误
-            // 控件侧判断本机出不了帧：记下来（由 [`fail`](Self::fail) 同时写状态和事件），
-            // 之后不再尝试出帧。
+            // 控件侧报告出帧路径不可用：只写进状态和事件，**不锁死**；
+            // 下一拍还会继续尝试（瞬时问题可能自行恢复）。
             ErikaCmd::VideoUnavailable(reason) => {
-                if let Some(message) = self.latch_video_unavailable(reason) {
-                    self.fail(ctx, message);
-                }
+                self.fail(ctx, format!("出帧路径不可用: {reason}"));
             }
             ErikaCmd::DisplayTick => return true,
         }
@@ -186,17 +176,6 @@ impl ErikaEngine {
         if let Err(e) = f(&mut self.presenter) {
             self.fail(ctx, format!("{what}: {e}"));
         }
-    }
-
-    /// 记下"本机出不了帧"。**第一次**返回要报出去的文案，之后返回 `None`（不重复报）。
-    fn latch_video_unavailable(&mut self, reason: String) -> Option<String> {
-        if self.video_unavailable {
-            return None;
-        }
-        self.video_unavailable = true;
-        let message = format!("出帧路径不可用，本机不再尝试: {reason}");
-        log::warn!("nsh-erika: {message}");
-        Some(message)
     }
 
     /// 失败的唯一出口：记忆 → 状态 → 事件，顺序固定、文案同一份。
@@ -277,9 +256,8 @@ impl ErikaEngine {
 
     /// 现在该不该渲这一帧。
     ///
-    /// 两件事都要成立：
-    /// 1. 本机有出帧路径（`video_unavailable` 是 latch，坏了就永远不再试）；
-    /// 2. 有地方画（平台事实：Windows 控件接货 / Android 窗口挂着）—— **Linux 没有这一条**。
+    /// 要有地方画（平台事实：Windows 控件接货 / Android 窗口挂着）—— **Linux 没有这一条**。
+    /// 出帧失败不再锁死这里：失败只写进 `error`，下一拍照样会重试。
     ///
     /// 刻意**没有**"可见性"这一条：最小化就不渲的收益（省带宽）抵不过要接 toplevel
     /// 可见性信号的成本，而且视频播放器最小化通常正是要听声音。藏起来之后引擎仍然
@@ -288,9 +266,6 @@ impl ErikaEngine {
     /// **节奏不在这里**：多久渲一次由 `schedule.frame_due()` + 消费背压共同决定
     /// （见 `pump_frame` 的文档）。
     fn can_show(&self) -> bool {
-        if self.video_unavailable {
-            return false;
-        }
         #[cfg(target_os = "windows")]
         if !self.frames.has_waker() {
             return false;
@@ -322,10 +297,11 @@ impl ErikaEngine {
     /// 代价：这是一种"按平均帧率切格子"的判据，**VFR（可变帧率）片源**会有轻微偏差
     /// （偶尔多等一格）。真遇到 VFR 再叠"用 `decoded_video_frames` 增量自校正"。
     fn content_due(&mut self) -> bool {
-        if !self.schedule.frame_due() {
-            return false; // 到 16ms 上限了，这一拍不出
-        }
         if !cfg!(target_os = "android") {
+            if !self.schedule.frame_due() {
+                return false; // 到 16ms 上限了，这一拍不出
+            }
+            self.schedule.frame_mark();
             return true;
         }
         let every = self
@@ -449,9 +425,6 @@ impl ThreadActor for ErikaEngine {
                     self.fail(&ctx, reason);
                 }
                 self.schedule.audio_reset();
-                // 真出完这一帧之后才记上限那一拍（和 `audio_reset` 同一个位置）——
-                // 渲失败 / 本机没有出帧路径时不该提前把它吃掉。
-                self.schedule.frame_mark();
             }
             // 2) 音频
             if self.schedule.audio_due() {

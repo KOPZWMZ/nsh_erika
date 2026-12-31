@@ -41,6 +41,12 @@
   （弹幕只有 24fps），一并修了。
 - 清掉 `docs/api.md` 里过时的 `FrameRate` / `set_frame_rate` / `frame_rate` 描述
   （那个 API 早前就删了）。
+- `FrameCounters` 从 `escape-hatch` 的 `video` 模块移到常驻的 `state`
+  （`nsh_erika::state::FrameCounters`）：`ErikaPlayer::frame_counters()` 现在不开逃生舱
+  也能写出返回类型。
+- 出帧路径失败不再 latch（原 `video_unavailable`）：只写 `ErikaStatus::error` 并发
+  `ErikaEvent::Error`，下一拍继续重试；避免一次瞬时失败（窗口/驱动抖动）把整个引擎
+  永久锁成只剩音频。
 - **输出模式固定为 `Auto`**（HDR 自动协商）：`PresenterConfig.renderer.output_mode =
   OutputMode::auto(1.0)`。HDR 源 + 显示器能播才升（Android 是 HDR10 PQ），否则 SDR，由 erika
   自己回落。没做构造期选项（Linux 常驻引擎改不了，`Auto` 已经是自动路径）。

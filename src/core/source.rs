@@ -542,7 +542,8 @@ impl ViewSource {
         self.canvas.aspect()
     }
 
-    /// 控件侧导入 dma-buf 失败时调：告诉引擎本机出不了帧（引擎据此停止导出、写进状态）。
+    /// 控件侧导入 dma-buf 失败时调：告诉引擎本机出不了帧（写进状态、发 Error 事件；
+    /// 引擎不锁死，仍会继续尝试）。
     ///
     /// 只在**第一次**调用有意义（引擎那边一次性置上），但重复调用无害。
     pub(crate) fn report_video_unavailable(&self, reason: String) {
