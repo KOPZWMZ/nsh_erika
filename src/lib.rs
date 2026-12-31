@@ -260,6 +260,8 @@ pub mod simple {
         VideoTrack, VideoTrackKind,
     };
     pub use crate::component::media::MediaSource;
+    /// 画布比例（[`VideoCommand::SetCanvasAspect`] 的参数）。
+    pub use crate::core::source::CanvasAspect;
     /// 字幕坐标空间（[`VideoCommand::SetSubtitleLayout`] 的参数）。
     pub use ::erika::core::SubtitleLayout;
 }
@@ -300,6 +302,8 @@ pub use ::erika::PlayerState;
 /// **`erika_video_for(player)` = 句柄模式**（你给它一台引擎）。
 pub use component::{ErikaVideo, ErikaVideoElement, ErikaVideoProps, erika_video, erika_video_for};
 pub use core::player::ErikaPlayer;
+/// 画布比例：引擎出帧画布的目标宽高比（默认 `Source` = 跟片源）。
+pub use core::source::CanvasAspect;
 
 /// 会话守卫：**引擎的唯一所有者**，`Drop` 即关机。**只在 `escape-hatch` 下导出。**
 ///

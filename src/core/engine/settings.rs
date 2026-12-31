@@ -13,6 +13,7 @@ use erika::core::SubtitleLayout;
 
 use super::ErikaEngine;
 use crate::core::cmd::SettingsCmd;
+use crate::core::source::CanvasAspect;
 
 impl ErikaEngine {
     /// 参数类命令的总入口。
@@ -37,7 +38,7 @@ impl ErikaEngine {
             }
             SettingsCmd::CanvasAspect(aspect) => {
                 // 画布比例和字幕坐标空间是**一个旋钮**：设了比例（有黑边）字幕就
-                // 按整块输出画布排（`Output`），回到 `None`（跟片源、无黑边）恢复 `Picture`。
+                // 按整块输出画布排（`Output`），回到 `Source`（跟片源、无黑边）恢复 `Picture`。
                 // 之后仍可调 `ErikaSubtitle::set_layout` 手动覆盖。
                 //
                 // 只有 Linux / Windows 有导出几何（控件按比例算 `export_size`）；**Android
@@ -58,12 +59,12 @@ impl ErikaEngine {
     }
 }
 
-/// 画布比例 → 默认的字幕坐标空间：有黑边（`Some`）就用整块输出画布，否则跟视频矩形。
-fn canvas_layout(aspect: Option<f32>) -> SubtitleLayout {
-    if aspect.is_some() {
-        SubtitleLayout::Output
-    } else {
+/// 画布比例 → 默认的字幕坐标空间：固定比例（有黑边）就用整块输出画布，跟片源则跟视频矩形。
+fn canvas_layout(aspect: CanvasAspect) -> SubtitleLayout {
+    if aspect == CanvasAspect::Source {
         SubtitleLayout::Picture
+    } else {
+        SubtitleLayout::Output
     }
 }
 
@@ -73,7 +74,10 @@ mod tests {
 
     #[test]
     fn canvas_aspect_drives_the_default_subtitle_layout() {
-        assert_eq!(canvas_layout(Some(4.0 / 3.0)), SubtitleLayout::Output);
-        assert_eq!(canvas_layout(None), SubtitleLayout::Picture);
+        assert_eq!(
+            canvas_layout(CanvasAspect::Ratio4x3),
+            SubtitleLayout::Output
+        );
+        assert_eq!(canvas_layout(CanvasAspect::Source), SubtitleLayout::Picture);
     }
 }

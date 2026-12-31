@@ -88,7 +88,7 @@ use crate::core::session::{ErikaSession, RESIDENT_SESSION};
 
 #[cfg(feature = "escape-hatch")]
 use crate::core::source::ViewSource;
-use crate::core::source::{DanmakuSlot, FrameCounters};
+use crate::core::source::{CanvasAspect, DanmakuSlot, FrameCounters};
 
 use crate::events::{ErikaEventsListener, ErikaProgressListener, ErikaStatusListener};
 
@@ -490,34 +490,40 @@ impl ErikaPlayer {
         self.player.playback_snapshot().clock.rate()
     }
 
-    /// **画布比例**：引擎出帧/导出画布的目标宽高比（`None` = 跟片源）。
+    /// **画布比例**：引擎出帧/导出画布的目标宽高比。
     ///
-    /// 默认导出帧就是视频自己的比例（没有黑边）。设成 `Some(4.0 / 3.0)` / `Some(16.0 / 9.0)`
-    /// 之后，导出画布固定成那个比例、视频在内部内接、多出来的留黑，**字幕也会自动**
-    /// 按整块输出画布排（= `SubtitleLayout::Output`，能落进黑边里）；回到 `None` 会恢复
-    /// `Picture`。想另行指定坐标空间仍可调
+    /// 默认 [`CanvasAspect::Source`]（跟片源）：导出帧就是视频自己的比例、没有黑边。
+    /// 设成 [`CanvasAspect::Ratio4x3`] / [`CanvasAspect::Ratio16x9`] 等之后，导出画布固定
+    /// 成那个比例、视频在内部内接、多出来的留黑，**字幕也会自动**按整块输出画布排
+    /// （= `SubtitleLayout::Output`，能落进黑边里）；回到 `Source` 会恢复 `Picture`。
+    /// 想另行指定坐标空间仍可调
     /// [`ErikaSubtitle::set_layout`](crate::subtitle::ErikaSubtitle::set_layout)。
     ///
     /// 只有 Linux（dma-buf）与 Windows（共享纹理）有导出几何（控件按比例算
     /// `export_size`）；**Android 没有** —— 画布就是元素盒子，那边这个开关只剩字幕
-    /// 坐标空间那一步（要 4:3 就把元素做成 4:3）。非法值（非有限 / ≤ 0）会被忽略；
-    /// 改完暂停时也会重出一帧。
-    pub fn set_canvas_aspect(&self, aspect: Option<f32>) {
-        let aspect = match aspect {
-            Some(aspect) if aspect.is_finite() && aspect > 0.0 => Some(aspect),
-            Some(_) => {
-                log::debug!("erika.video: 忽略非法画布比例 {aspect:?}");
-                return;
-            }
-            None => None,
-        };
+    /// 坐标空间那一步（要 4:3 就把元素做成 4:3）。改完暂停时也会重出一帧。
+    pub fn set_canvas_aspect(&self, aspect: CanvasAspect) {
         self.send_settings(SettingsCmd::CanvasAspect(aspect));
     }
 
-    /// 当前画布比例（`None` = 跟片源）。读共享几何，非阻塞。Android 恒为 `None`
-    /// （那边没有画布几何，`set_canvas_aspect` 只切字幕坐标空间）。
-    pub fn canvas_aspect(&self) -> Option<f32> {
-        resolve(self.id).and_then(|source| source.aspect())
+    /// 当前画布比例（默认 [`CanvasAspect::Source`]）。读共享几何，非阻塞。
+    /// Android 恒为 `Source`（那边没有画布几何，`set_canvas_aspect` 只切字幕坐标空间）。
+    pub fn canvas_aspect(&self) -> CanvasAspect {
+        resolve(self.id).map_or(CanvasAspect::Source, |source| source.aspect())
+    }
+
+    /// 当前**画布（导出）尺寸**（物理像素）：引擎这会儿被要求出帧的大小。
+    ///
+    /// 和 [`video_size`](Self::video_size)（片源原始宽高）不是一回事 —— 导出尺寸是
+    /// 目标画布比例（[`canvas_aspect`](Self::canvas_aspect)）在控件盒子里的内接结果，
+    /// 决定了实际出帧分辨率和字幕/弹幕的排版视口。
+    ///
+    /// 读共享几何（控件每 tick 写），非阻塞。`None` = 还没算出来（控件还没报尺寸 /
+    /// 会话已销毁）；**Android 恒为 `None`**（没有导出几何，画面尺寸就是元素盒子，
+    /// 用 [`video_size`](Self::video_size) 摆元素）。
+    pub fn canvas_size(&self) -> Option<(u32, u32)> {
+        let export = resolve(self.id)?.canvas_export_size();
+        (export.0 > 0 && export.1 > 0).then_some(export)
     }
 
     /// 获取当前的视频解码帧数，引擎渲染帧数。

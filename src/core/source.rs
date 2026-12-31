@@ -104,7 +104,7 @@ pub(crate) fn fit_size(aspect: Option<f32>, width: f32, height: f32) -> (f32, f3
 ///
 /// 目标比例默认是视频自己的比例（导出帧不含黑边）；设置了
 /// [`ErikaPlayer::set_canvas_aspect`](crate::ErikaPlayer::set_canvas_aspect) 之后
-/// 就是那个固定比例（如 4:3 / 16:9），视频在导出帧内部内接、多出来的留黑 ——
+/// 就是 [`CanvasAspect`] 里那个固定比例，视频在导出帧内部内接、多出来的留黑 ——
 /// 配合 `SubtitleLayout::Output` 字幕就能落进黑边里。
 pub(crate) fn export_size(aspect: Option<f32>, width: u32, height: u32) -> (u32, u32) {
     let (width, height) = fit_size(aspect, width as f32, height as f32);
@@ -112,6 +112,45 @@ pub(crate) fn export_size(aspect: Option<f32>, width: u32, height: u32) -> (u32,
         width.round().max(1.0) as u32,
         height.round().max(1.0) as u32,
     )
+}
+
+/// 画布比例：引擎出帧画布（导出帧）的目标宽高比。
+///
+/// - [`Source`](Self::Source)（默认）= 跟片源：导出帧就是视频自己的比例，没有黑边；
+/// - 固定比例：导出画布固定成该比例，视频在内部内接留黑，**字幕也会自动**切到整块
+///   输出画布（`SubtitleLayout::Output`）。
+///
+/// 只有 **Linux（dma-buf）与 Windows（共享纹理）** 有导出几何（控件按比例算
+/// [`export_size`]）；**Android 没有**（画布就是元素盒子），那边这个设置只剩字幕
+/// 坐标空间那一步。
+///
+/// ```ignore
+/// use nsh_erika::CanvasAspect;
+/// player.set_canvas_aspect(CanvasAspect::Ratio4x3);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CanvasAspect {
+    /// 跟片源（默认）：导出帧就是视频自己的比例，没有黑边。
+    #[default]
+    Source,
+    /// 4:3。
+    Ratio4x3,
+    /// 16:9。
+    Ratio16x9,
+    /// 21:9（超宽）。
+    Ratio21x9,
+}
+
+impl CanvasAspect {
+    /// 固定比例的宽高比数值；[`Source`](Self::Source) 返回 `None`（= 跟片源）。
+    pub fn ratio(self) -> Option<f32> {
+        match self {
+            Self::Source => None,
+            Self::Ratio4x3 => Some(4.0 / 3.0),
+            Self::Ratio16x9 => Some(16.0 / 9.0),
+            Self::Ratio21x9 => Some(21.0 / 9.0),
+        }
+    }
 }
 
 /// 帧邮箱：1 格、最后写入者胜。
@@ -400,18 +439,18 @@ impl Default for CanvasSize {
 pub(crate) struct Canvas {
     /// 画布 + 导出尺寸 + DPI。低频，用锁。
     pub(crate) size: Arc<Mutex<CanvasSize>>,
-    /// 目标画布宽高比（`None` = 跟片源）。引擎写、平台控件读：控件按它算
-    /// [`export_size`]，导出帧里因此带黑边。
+    /// 目标画布比例（默认 [`CanvasAspect::Source`] = 跟片源）。引擎写、平台控件读：
+    /// 控件按它算 [`export_size`]，导出帧里因此带黑边。
     ///
     /// Android 不写它（画布就是元素盒子，没有导出几何）。
-    aspect: Arc<Mutex<Option<f32>>>,
+    aspect: Arc<Mutex<CanvasAspect>>,
 }
 
 impl Canvas {
     pub(crate) fn new() -> Self {
         Self {
             size: Arc::new(Mutex::new(CanvasSize::default())),
-            aspect: Arc::new(Mutex::new(None)),
+            aspect: Arc::new(Mutex::new(CanvasAspect::Source)),
         }
     }
 
@@ -422,11 +461,11 @@ impl Canvas {
         let canvas_size = self.size();
         canvas_size.export.0 > 0 && canvas_size.export.1 > 0
     }
-    pub(crate) fn aspect(&self) -> Option<f32> {
+    pub(crate) fn aspect(&self) -> CanvasAspect {
         *self.aspect.lock().unwrap_or_else(|p| p.into_inner())
     }
     #[cfg(not(target_os = "android"))]
-    pub(crate) fn set_aspect(&self, aspect: Option<f32>) {
+    pub(crate) fn set_aspect(&self, aspect: CanvasAspect) {
         *self.aspect.lock().unwrap_or_else(|p| p.into_inner()) = aspect;
     }
 }
@@ -498,8 +537,8 @@ impl ViewSource {
         (width > 0 && height > 0).then(|| width as f32 / height as f32)
     }
 
-    /// 目标画布宽高比（`None` = 跟片源）。控件算 [`export_size`] 时优先用它。
-    pub(crate) fn aspect(&self) -> Option<f32> {
+    /// 目标画布比例（[`CanvasAspect::Source`] = 跟片源）。控件算 [`export_size`] 时优先用它。
+    pub(crate) fn aspect(&self) -> CanvasAspect {
         self.canvas.aspect()
     }
 
@@ -530,6 +569,10 @@ impl ViewSource {
     /// libass 的 `PlayRes` —— 所以这个值变，字幕/弹幕的排版视口也跟着变。
     pub fn set_canvas_size(&self, canvas_size: CanvasSize) {
         *self.canvas.size() = canvas_size;
+    }
+    /// 当前画布（导出）尺寸（物理像素）。`(0, 0)` = 控件还没报过（Android 恒为它）。
+    pub(crate) fn canvas_export_size(&self) -> (u32, u32) {
+        self.canvas.size().export
     }
     /// 摘掉叫醒回调（控件卸载 / 换绑时）。
     #[cfg(target_os = "windows")]
@@ -672,10 +715,18 @@ mod tests {
     #[test]
     fn canvas_aspect_round_trips() {
         let canvas = Canvas::new();
-        assert_eq!(canvas.aspect(), None);
-        canvas.set_aspect(Some(4.0 / 3.0));
-        assert_eq!(canvas.aspect(), Some(4.0 / 3.0));
-        canvas.set_aspect(None);
-        assert_eq!(canvas.aspect(), None);
+        assert_eq!(canvas.aspect(), CanvasAspect::Source);
+        canvas.set_aspect(CanvasAspect::Ratio4x3);
+        assert_eq!(canvas.aspect(), CanvasAspect::Ratio4x3);
+        canvas.set_aspect(CanvasAspect::Source);
+        assert_eq!(canvas.aspect(), CanvasAspect::Source);
+    }
+
+    #[test]
+    fn canvas_aspect_maps_to_ratios() {
+        assert_eq!(CanvasAspect::Source.ratio(), None);
+        assert_eq!(CanvasAspect::Ratio4x3.ratio(), Some(4.0 / 3.0));
+        assert_eq!(CanvasAspect::Ratio16x9.ratio(), Some(16.0 / 9.0));
+        assert_eq!(CanvasAspect::Ratio21x9.ratio(), Some(21.0 / 9.0));
     }
 }

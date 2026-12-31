@@ -35,6 +35,7 @@ use erika::core::SubtitleLayout;
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 
 use crate::ErikaPlayer;
+use crate::core::source::CanvasAspect;
 
 /// 下一个要发的命令号。单调递增、**永不复用** —— 所以"两次相同的动作"不会被相等比较吃掉。
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -119,9 +120,9 @@ pub enum VideoCommand {
     SetDanmakuOffset(i64),
     /// 清空所有弹幕轨。
     ClearDanmaku,
-    /// 画布（导出/出帧）的目标宽高比（`None` = 跟片源）。设了比例字幕自动切到
-    /// `Output`（进黑边），回到 `None` 自动恢复 `Picture`；Android 只有字幕那一步。
-    SetCanvasAspect(Option<f32>),
+    /// 画布（导出/出帧）的目标宽高比（默认 `Source` = 跟片源）。设了比例字幕自动切到
+    /// `Output`（进黑边），回到 `Source` 自动恢复 `Picture`；Android 只有字幕那一步。
+    SetCanvasAspect(CanvasAspect),
     /// 字幕坐标空间：`Picture`（相对视频矩形）或 `Output`（整块输出画布，含黑边）。
     SetSubtitleLayout(SubtitleLayout),
 }

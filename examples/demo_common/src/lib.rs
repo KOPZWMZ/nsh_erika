@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
+use nsh_erika::simple::CanvasAspect;
 
 /// 片源：`TEST_VIDEO`（环境变量）。空串 = 没有媒体。
 pub fn test_video() -> String {
@@ -43,34 +44,28 @@ pub fn fit_video(aspect: Option<f32>, size: Size<Points>) -> (f32, f32) {
 }
 
 /// 「画布比例」测试按钮的档位：自动（跟片源）→ 4:3 → 16:9 → 21:9 → 自动。
-pub const CANVAS_ASPECTS: [Option<f32>; 4] =
-    [None, Some(4.0 / 3.0), Some(16.0 / 9.0), Some(21.0 / 9.0)];
+pub const CANVAS_ASPECTS: [CanvasAspect; 4] = [
+    CanvasAspect::Source,
+    CanvasAspect::Ratio4x3,
+    CanvasAspect::Ratio16x9,
+    CanvasAspect::Ratio21x9,
+];
 
 /// 档位的显示名：`自动` / `4:3` / `16:9` / `21:9`。
-pub fn canvas_aspect_label(aspect: Option<f32>) -> String {
-    let near = |target: f32| aspect.is_some_and(|a| (a - target).abs() < 0.01);
-    if aspect.is_none() {
-        "自动".to_string()
-    } else if near(4.0 / 3.0) {
-        "4:3".to_string()
-    } else if near(16.0 / 9.0) {
-        "16:9".to_string()
-    } else if near(21.0 / 9.0) {
-        "21:9".to_string()
-    } else {
-        format!("{:.2}:1", aspect.unwrap_or(0.0))
+pub fn canvas_aspect_label(aspect: CanvasAspect) -> &'static str {
+    match aspect {
+        CanvasAspect::Source => "自动",
+        CanvasAspect::Ratio4x3 => "4:3",
+        CanvasAspect::Ratio16x9 => "16:9",
+        CanvasAspect::Ratio21x9 => "21:9",
     }
 }
 
 /// 下一个档位（当前值不在表里就从「自动」的下一格开始）。
-pub fn next_canvas_aspect(current: Option<f32>) -> Option<f32> {
+pub fn next_canvas_aspect(current: CanvasAspect) -> CanvasAspect {
     let index = CANVAS_ASPECTS
         .iter()
-        .position(|candidate| match (candidate, current) {
-            (None, None) => true,
-            (Some(a), Some(b)) => (a - b).abs() < 0.01,
-            _ => false,
-        })
+        .position(|candidate| *candidate == current)
         .unwrap_or(0);
     CANVAS_ASPECTS[(index + 1) % CANVAS_ASPECTS.len()]
 }

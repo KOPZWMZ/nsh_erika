@@ -36,6 +36,7 @@ use erika::MediaRequest;
 use erika::core::SubtitleLayout;
 
 use crate::core::player::{SubtitlePlacement, SubtitleTextStyle};
+use crate::core::source::CanvasAspect;
 use erika::danmaku::DanmakuLayoutConfig;
 #[cfg(feature = "escape-hatch")]
 use erika::presenter::PresenterRuntime;
@@ -115,10 +116,10 @@ pub(crate) enum SettingsCmd {
     AudioTrack(Option<i64>),
     /// 选字幕轨(`None` = 关字幕):同上,会 flush 音频环。
     SubtitleTrack(Option<i64>),
-    /// 画布（导出/出帧）的目标宽高比（`None` = 跟片源）。动的是控件几何 + 帧槽发布，
-    /// 顺带把字幕坐标空间切到对应的默认值（`Some` → `Output`，`None` → `Picture`）。
+    /// 画布（导出/出帧）的目标宽高比（默认 `Source` = 跟片源）。动的是控件几何 + 帧槽发布，
+    /// 顺带把字幕坐标空间切到对应的默认值（固定比例 → `Output`，`Source` → `Picture`）。
     /// Android 没有导出几何，只剩字幕那一步。
-    CanvasAspect(Option<f32>),
+    CanvasAspect(CanvasAspect),
 }
 
 /// 弹幕:开关 / 加轨 / 样式 / 清空。

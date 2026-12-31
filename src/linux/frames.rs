@@ -99,7 +99,11 @@ impl FrameBinder {
             //   1. 少合成/少搬运一大截像素（竖版控件里放 16:9 的片子能省一半以上）；
             //   2. erika 拿这个尺寸当 libass 的 `PlayRes`，所以字幕按它排版后不会再被
             //      aspect-fit 拉伸 —— 非全屏时字幕变扁那个 bug 顺带没了。
-            let export = export_size(source.aspect().or(source.video_aspect()), width, height);
+            let export = export_size(
+                source.aspect().ratio().or(source.video_aspect()),
+                width,
+                height,
+            );
             // 每个 tick 都更新几何；**渲不渲由引擎的 `content_due()` 决定**
             // （媒体时间跨过新的内容帧序号才渲），这里只管"敲门"和几何。
             //

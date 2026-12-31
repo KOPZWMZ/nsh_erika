@@ -19,7 +19,7 @@ use nsh_base::theme;
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 use nsh_erika::PlatformComponents;
-use nsh_erika::simple::{CommandRequest, VideoCommand};
+use nsh_erika::simple::{CanvasAspect, CommandRequest, VideoCommand};
 use nsh_erika_demo_common::{bar, canvas_aspect_label, clock, next_canvas_aspect, tap, test_video};
 
 /// The app's UI set (`nsh.json` `"rust"`).
@@ -68,7 +68,7 @@ fn PropsPage() -> impl IntoElement {
     // 倍速在 0.5 / 1 / 1.5 / 2 之间循环
     let rate = signal(1.0_f64);
     // 画布比例（`None` = 跟片源）：自动 → 4:3 → 16:9 → 21:9，走 `command`
-    let canvas_aspect = signal(None::<f32>);
+    let canvas_aspect = signal(CanvasAspect::Source);
     // 帧率读数：props 路线没有句柄读 `frame_counters()`，靠组件的 `on_frames` 事件
     // （每秒一份**累计值**），自己差分出 `上屏 / 解码 / 白渲` 三个速率。
     let fps_line = signal(String::from("上屏 --/s · 解码 --/s · 白渲 --/s"));

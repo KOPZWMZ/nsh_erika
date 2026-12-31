@@ -40,6 +40,7 @@ view()
 | **简化模式的数据结构**（`src` 载荷 / 命令 / 事件） | `nsh_erika::simple::*`（`MediaSource`、`CommandRequest`、`VideoCommand`、`VideoEvent`、`VideoState`、`VideoProgress`、`VideoFrames`、`VideoTrack` …） |
 | 播放器句柄 / 注册 / 控件名 / **画面（句柄路线）** | `nsh_erika::{ErikaPlayer, erika_video_for, register, COMPONENT_NAME, PlatformComponents}` |
 | 打开媒体的请求、播放状态 | `nsh_erika::{MediaRequest, PlayerState}`（高频，特意留在根上） |
+| 画布比例（枚举：跟片源 / 4:3 / 16:9 / 21:9） | `nsh_erika::CanvasAspect`（`simple` 里也有一份，给 `VideoCommand` 用） |
 | 弹幕：句柄 + 快照 + 五组样式 | `nsh_erika::danmaku::*` |
 | 字幕：句柄 + 快照 + 外观 / 版面 / 延迟 | `nsh_erika::subtitle::*` |
 | 轨道：列表 / 选择 / 外挂字幕 | `nsh_erika::tracks::*` |
@@ -269,7 +270,8 @@ erika_video().src(uri).command(move || command.get())
 | `frame_rate()` | 当前输出帧率设置 | 引擎状态 |
 | `frame_counters()` | `video::FrameCounters`：`decoded`（真解出的帧）/ `rendered`（引擎出帧次数）/ `presented`（真上屏次数）+ `wasted()`。**单调递增不清零**，速率自己差分 | 引擎 |
 | `video_size()` | 视频原始宽高（宿主按比例摆画面用；Android 必须用） | 直连 |
-| `canvas_aspect()` | 当前画布比例（`None` = 跟片源；读共享几何，最多滞后一条命令。Android 恒为 `None`） | 引擎 |
+| `canvas_size()` | 画布/导出尺寸（物理像素，决定出帧分辨率与字幕排版视口）；`None` = 还没算出来 / Android 没有导出几何 | 共享几何 |
+| `canvas_aspect()` | 当前画布比例（`CanvasAspect`，默认 `Source` = 跟片源；读共享几何，最多滞后一条命令。Android 恒为 `Source`） | 引擎 |
 
 **UI 推荐做法**：低频界面 `set_interval(200ms)` 拉一次就够（按钮按下时再乐观写一遍）；
 要"发生那一刻立刻反应"（播完切下一集、缓冲指示器、错误提示）就订阅事件，见上面三条通道。
@@ -334,15 +336,19 @@ player.tracks().remove_subtitle(track_id);
 
 ## 画布比例与字幕布局
 
-默认画布就是**视频自己的比例**（没有黑边）。想固定成 4:3 / 16:9 这种比例（视频在内部
+默认画布就是**视频自己的比例**（没有黑边）。想固定成 4:3 / 16:9 / 21:9 这种比例（视频在内部
 内接、多出来的留黑），一行就够：
 
 ```rust
-player.set_canvas_aspect(Some(4.0 / 3.0));   // None = 跟片源（默认）
+use nsh_erika::CanvasAspect;
+
+player.set_canvas_aspect(CanvasAspect::Ratio4x3);   // CanvasAspect::Source = 跟片源（默认）
 ```
 
+- 枚举只有四个：`Source`（跟片源）/ `Ratio4x3` / `Ratio16x9` / `Ratio21x9`；
+  `CanvasAspect::ratio() -> Option<f32>` 给需要数值的场合（`Source` = `None`）。
 - 设了画布比例，字幕**自动**换成整块输出画布坐标（`SubtitleLayout::Output`，能落进黑边）；
-  回到 `None` 自动恢复 `Picture`。要单独指定坐标空间就调
+  回到 `Source` 自动恢复 `Picture`。要单独指定坐标空间就调
   `player.subtitle().set_layout(SubtitleLayout::Picture | Output)`，它会覆盖自动设定。
 - `SubtitleLayout::Picture`（默认）：字幕相对**内接后的视频矩形**排版；
   `SubtitleLayout::Output`：按**整块输出画布**排版，包括 letterbox / pillarbox 黑边。
@@ -351,11 +357,10 @@ player.set_canvas_aspect(Some(4.0 / 3.0));   // None = 跟片源（默认）
   是分开的：视频尺寸（`video_size()`，片源原始宽高）和画布/导出尺寸（决定输出分辨率）。
 - `set_canvas_aspect` 的几何部分只在 **Linux（dma-buf）与 Windows（共享纹理）** 生效 ——
   那两个平台由控件按目标比例算 `export_size`。**Android 没有导出几何**：画布就是 NSH
-  元素的盒子，想 4:3 就把元素做成 4:3；`set_canvas_aspect(Some(..))` 在安卓上只剩
-  “切字幕坐标空间”那一步（`canvas_aspect()` 也恒为 `None`）。
+  元素的盒子，想 4:3 就把元素做成 4:3；`set_canvas_aspect(..)` 在安卓上只剩
+  “切字幕坐标空间”那一步（`canvas_aspect()` 也恒为 `Source`）。
 - 元素尺寸最好也做成目标比例：控件会把导出帧再内接进自己的盒子，盒子比例不对就多一层黑边。
-- 这些设置都**立即返回**（走引擎队列）；暂停时改也会重出一帧。非法比例（非有限 / ≤ 0）
-  会被忽略。
+- 这些设置都**立即返回**（走引擎队列）；暂停时改也会重出一帧。
 - 读回：`player.canvas_aspect()`、`player.subtitle().state().layout`。
 - props 路线（`erika_video()`）对应 `VideoCommand::SetCanvasAspect`
   （同样自动带字幕布局）/ `VideoCommand::SetSubtitleLayout`（手动覆盖）。

@@ -12,11 +12,14 @@
 
 ### 新增
 
-- **画布比例**：`ErikaPlayer::set_canvas_aspect(Option<f32>)` / `canvas_aspect()`。
-  `None` = 跟片源（默认，导出帧无黑边）；设成 `4.0/3.0`、`16.0/9.0` 等之后，导出画布固定成
-  该比例、视频在内部内接留黑，字幕也自动切到整块输出画布（`SubtitleLayout::Output`）；
-  回到 `None` 则恢复 `Picture`。Linux（dma-buf）与 Windows（共享纹理）生效；Android 没有
-  导出几何（画布就是元素盒子），这个开关只剩字幕坐标空间那一步。
+- **画布比例**：`ErikaPlayer::set_canvas_aspect(CanvasAspect)` / `canvas_aspect()`，
+  枚举 `CanvasAspect::{Source, Ratio4x3, Ratio16x9, Ratio21x9}`（`Source` = 跟片源，默认，
+  导出帧无黑边；`ratio()` 给出 `Option<f32>`）。设了固定比例后导出画布固定成该比例、视频在
+  内部内接留黑，字幕也自动切到整块输出画布（`SubtitleLayout::Output`）；回到 `Source` 则恢复
+  `Picture`。Linux（dma-buf）与 Windows（共享纹理）生效；Android 没有导出几何（画布就是
+  元素盒子），这个开关只剩字幕坐标空间那一步。
+- `ErikaPlayer::canvas_size()`：当前画布（导出）尺寸（物理像素），和 `video_size()`（片源原始宽高）
+  分开报；`None` = 还没算出来 / Android 没有导出几何。
 - **字幕坐标空间**：`ErikaSubtitle::set_layout(SubtitleLayout)` —— `Picture`（默认，相对
   视频矩形）或 `Output`（整块输出画布，含黑边）；`SubtitleSnapshot` 多 `layout` 字段。
   平时由 `set_canvas_aspect` 自动带；这个方法用于单独指定或手动覆盖。

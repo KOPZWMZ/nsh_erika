@@ -193,7 +193,7 @@ impl NativeComponent for ErikaView {
         // Windows 上这个值还有第二个作用 —— 引擎线程拿它去 attach/resize 出图面
         // （见 `core/engine/render.rs::ensure_win_surface`），所以快照本身就是内接矩形大小，
         // 弹幕/字幕的排版视口也跟 Linux 的 `PlayRes` 一致。
-        let aspect = source.aspect().or(source.video_aspect());
+        let aspect = source.aspect().ratio().or(source.video_aspect());
         let export = export_size(aspect, width, height);
 
         source.set_canvas_size(CanvasSize { export, scale });

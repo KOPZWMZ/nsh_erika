@@ -22,7 +22,7 @@ use nsh_base::theme;
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 use nsh_erika::PlatformComponents;
-use nsh_erika::{PlayerState, events::ErikaEvent};
+use nsh_erika::{CanvasAspect, PlayerState, events::ErikaEvent};
 use nsh_erika_demo_common::{
     Snapshot, bar, canvas_aspect_label, fit_video, next_canvas_aspect, status_line, tap, test_video,
 };
@@ -90,7 +90,7 @@ fn HandlePage() -> impl IntoElement {
     // 「全屏」测试按钮：画面盒子从"按视频比例内接"切成"铺满舞台"，再点一次还原。
     let fullscreen = signal(false);
     // 「比例」测试按钮：画布比例（`None` = 跟片源）。盒子也按它算，这样 4:3 时导出帧正好铺满盒子。
-    let canvas_aspect = signal(None::<f32>);
+    let canvas_aspect = signal(CanvasAspect::Source);
 
     // ① 进度：10Hz，位置 + 时长引擎已经算好
     let mut progress = player.subscribe_progress();
@@ -306,7 +306,7 @@ fn HandlePage() -> impl IntoElement {
                     let width = if fullscreen.get() {
                         stage.width.0
                     } else {
-                        fit_video(canvas_aspect.get().or(aspect.get()), stage).0
+                        fit_video(canvas_aspect.get().ratio().or(aspect.get()), stage).0
                     };
                     Length::from(Points(width))
                 })
@@ -315,7 +315,7 @@ fn HandlePage() -> impl IntoElement {
                     let height = if fullscreen.get() {
                         stage.height.0
                     } else {
-                        fit_video(canvas_aspect.get().or(aspect.get()), stage).1
+                        fit_video(canvas_aspect.get().ratio().or(aspect.get()), stage).1
                     };
                     Length::from(Points(height))
                 })
