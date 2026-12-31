@@ -33,6 +33,7 @@
 use std::time::Duration;
 
 use erika::MediaRequest;
+use erika::core::SubtitleLayout;
 
 use crate::core::player::{SubtitlePlacement, SubtitleTextStyle};
 use erika::danmaku::DanmakuLayoutConfig;
@@ -114,6 +115,10 @@ pub(crate) enum SettingsCmd {
     AudioTrack(Option<i64>),
     /// 选字幕轨(`None` = 关字幕):同上,会 flush 音频环。
     SubtitleTrack(Option<i64>),
+    /// 画布（导出/出帧）的目标宽高比（`None` = 跟片源）。动的是控件几何 + 帧槽发布，
+    /// 顺带把字幕坐标空间切到对应的默认值（`Some` → `Output`，`None` → `Picture`）。
+    /// Android 没有导出几何，只剩字幕那一步。
+    CanvasAspect(Option<f32>),
 }
 
 /// 弹幕:开关 / 加轨 / 样式 / 清空。
@@ -169,6 +174,9 @@ pub(crate) enum SubtitleCmd {
     Placement(SubtitlePlacement),
     /// 字幕延迟(微秒,正 = 晚出)。
     Delay(i64),
+    /// 字幕坐标空间：`Picture` = 相对内接后的视频矩形，`Output` = 整块输出画布
+    /// （含黑边）。上游 `set_subtitle_layout` 会重排当前字幕并刷新 overlay。
+    Layout(SubtitleLayout),
 }
 
 /// 画布挂载（**只有 Android 有**）。

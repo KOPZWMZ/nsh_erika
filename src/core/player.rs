@@ -490,6 +490,36 @@ impl ErikaPlayer {
         self.player.playback_snapshot().clock.rate()
     }
 
+    /// **画布比例**：引擎出帧/导出画布的目标宽高比（`None` = 跟片源）。
+    ///
+    /// 默认导出帧就是视频自己的比例（没有黑边）。设成 `Some(4.0 / 3.0)` / `Some(16.0 / 9.0)`
+    /// 之后，导出画布固定成那个比例、视频在内部内接、多出来的留黑，**字幕也会自动**
+    /// 按整块输出画布排（= `SubtitleLayout::Output`，能落进黑边里）；回到 `None` 会恢复
+    /// `Picture`。想另行指定坐标空间仍可调
+    /// [`ErikaSubtitle::set_layout`](crate::subtitle::ErikaSubtitle::set_layout)。
+    ///
+    /// 只有 Linux（dma-buf）与 Windows（共享纹理）有导出几何（控件按比例算
+    /// `export_size`）；**Android 没有** —— 画布就是元素盒子，那边这个开关只剩字幕
+    /// 坐标空间那一步（要 4:3 就把元素做成 4:3）。非法值（非有限 / ≤ 0）会被忽略；
+    /// 改完暂停时也会重出一帧。
+    pub fn set_canvas_aspect(&self, aspect: Option<f32>) {
+        let aspect = match aspect {
+            Some(aspect) if aspect.is_finite() && aspect > 0.0 => Some(aspect),
+            Some(_) => {
+                log::debug!("erika.video: 忽略非法画布比例 {aspect:?}");
+                return;
+            }
+            None => None,
+        };
+        self.send_settings(SettingsCmd::CanvasAspect(aspect));
+    }
+
+    /// 当前画布比例（`None` = 跟片源）。读共享几何，非阻塞。Android 恒为 `None`
+    /// （那边没有画布几何，`set_canvas_aspect` 只切字幕坐标空间）。
+    pub fn canvas_aspect(&self) -> Option<f32> {
+        resolve(self.id).and_then(|source| source.aspect())
+    }
+
     /// 获取当前的视频解码帧数，引擎渲染帧数。
     pub fn frame_counters(&self) -> Option<FrameCounters> {
         resolve(self.id).map(|s| s.frame_counters())

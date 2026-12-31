@@ -1,8 +1,8 @@
 [package]
 name = "nsh-app-erika-demo-danmaku"
-version = "0.3.0"
-edition = "2024"
-publish = false
+version = { workspace = true }
+edition = { workspace = true }
+publish = { workspace = true }
 
 [dependencies]
 nsh-core = "0.11.1"
@@ -22,5 +22,5 @@ nsh-platform-windows = { version = "0.11.1", default-features = false }
 
 [patch.crates-io]
 # nsh 的生成 workspace 只读 app manifest 里的 [patch]（#6641，nsh 0.10 起）。
-# 和仓库根的 [patch] 同来源（liberika branch main；发版时一起换 tag）。
-wgpu-hal = { git = "https://github.com/AimesSoft/liberika", branch = "main" }
+# 和仓库根的 [patch] 同来源（liberika tag v0.4.0）。
+wgpu-hal = { git = "https://github.com/AimesSoft/liberika", tag = "v0.4.0" }

@@ -120,6 +120,7 @@ impl ErikaEngine {
                 return None;
             }
             let canvas_size = *self.canvas.size();
+            self.last_export = Some(canvas_size.export);
             (
                 canvas_size.export.0,
                 canvas_size.export.1,

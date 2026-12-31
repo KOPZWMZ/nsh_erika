@@ -100,6 +100,12 @@ pub(crate) struct ErikaEngine {
     /// 记序号则**没有相位的存身之处**：序号完全由 `媒体时间 / 帧间隔` 决定，
     /// 每一格只可能"交过"或"没交过"，seek 到哪里都不会把节拍推歪。
     pub(super) content_index: Option<u128>,
+
+    /// 上一帧真正渲染时用的导出尺寸（物理像素）。控件每帧都会把新的 `CanvasSize`
+    /// 写进 `canvas`，和这里不同就说明**导出几何变了**（窗口 resize / 改了画布比例），
+    /// 即使暂停、内容序号没变也要重出一帧。见 [`export_changed`](Self::export_changed)。
+    #[cfg(not(target_os = "android"))]
+    pub(super) last_export: Option<(u32, u32)>,
 }
 impl ErikaEngine {
     pub(crate) fn new(frames: Arc<FrameSlot>, danmaku: Arc<DanmakuSlot>, canvas: Canvas) -> Self {
@@ -119,6 +125,8 @@ impl ErikaEngine {
             video_unavailable: false,
             source_interval: None,
             content_index: None,
+            #[cfg(not(target_os = "android"))]
+            last_export: None,
             schedule,
             #[cfg(any(target_os = "windows", target_os = "android"))]
             surface_metrics: None,
@@ -141,7 +149,7 @@ impl ErikaEngine {
             ErikaCmd::Playback(c) => self.on_playback(c, ctx),
             ErikaCmd::Settings(c) => self.on_settings(c, ctx),
             ErikaCmd::Danmaku(c) => self.on_danmaku(c, ctx),
-            ErikaCmd::Subtitle(c) => self.on_subtitle(c),
+            ErikaCmd::Subtitle(c) => self.on_subtitle(c, ctx),
             #[cfg(feature = "escape-hatch")]
             ErikaCmd::Call(job) => job(&mut self.presenter), // 逃生舱:不代捕错误
             // 控件侧判断本机出不了帧：记下来（由 [`fail`](Self::fail) 同时写状态和事件），
@@ -202,6 +210,7 @@ impl ErikaEngine {
             subtitle: SubtitleSnapshot::from_parts(
                 self.presenter.subtitle_style(),
                 self.presenter.subtitle_delay_micros(),
+                self.presenter.subtitle_layout(),
             ),
             volume: self.presenter.volume() as f32,
             muted: self.presenter.muted(),
@@ -321,6 +330,24 @@ impl ErikaEngine {
         true
     }
 
+    /// 导出几何变了吗（画布尺寸 / 画布比例）—— 变了就**暂停也要重出一帧**。
+    ///
+    /// 控件每帧把 `CanvasSize` 写进来，只有和上一帧真正渲染过的尺寸不同才算变。
+    /// 没有这条，暂停时改画布比例（4:3 ↔ 16:9）或窗口 resize 都不会有新帧。
+    #[cfg(not(target_os = "android"))]
+    fn export_changed(&self) -> bool {
+        if !self.can_show() {
+            return false;
+        }
+        let canvas = self.canvas.size();
+        canvas.export.0 > 0 && canvas.export.1 > 0 && self.last_export != Some(canvas.export)
+    }
+    /// Android 没有导出几何（erika 直接画进 `ANativeWindow`），恒为 `false`。
+    #[cfg(target_os = "android")]
+    fn export_changed(&self) -> bool {
+        false
+    }
+
     /// 排空 erika 的事件流，把**白名单里的离散事实**翻译成 [`ErikaEvent`] 转发出去。
     ///
     /// 纯转发：这里不判断"该不该通知"，也不更新状态 —— 上游说什么就转什么，
@@ -400,7 +427,7 @@ impl ThreadActor for ErikaEngine {
                 self.publish_danmaku_state();
             }
             // 1) 出帧
-            if render && self.content_due() {
+            if render && (self.content_due() || self.export_changed()) {
                 if let Some(reason) = self.pump_frame() {
                     self.fail(&ctx, reason);
                 }

@@ -6,6 +6,23 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)：每版分「新增 / 变更
 （破坏性）/ 修复 / 文档」几节，破坏性的写在最显眼的位置。
 
+## [0.4.0] - 2026-12-31
+
+**跟随 liberika 0.4.0；新增按比例导出与字幕坐标空间。**
+
+### 新增
+
+- **画布比例**：`ErikaPlayer::set_canvas_aspect(Option<f32>)` / `canvas_aspect()`。
+  `None` = 跟片源（默认，导出帧无黑边）；设成 `4.0/3.0`、`16.0/9.0` 等之后，导出画布固定成
+  该比例、视频在内部内接留黑，字幕也自动切到整块输出画布（`SubtitleLayout::Output`）；
+  回到 `None` 则恢复 `Picture`。Linux（dma-buf）与 Windows（共享纹理）生效；Android 没有
+  导出几何（画布就是元素盒子），这个开关只剩字幕坐标空间那一步。
+- **字幕坐标空间**：`ErikaSubtitle::set_layout(SubtitleLayout)` —— `Picture`（默认，相对
+  视频矩形）或 `Output`（整块输出画布，含黑边）；`SubtitleSnapshot` 多 `layout` 字段。
+  平时由 `set_canvas_aspect` 自动带；这个方法用于单独指定或手动覆盖。
+  props 路线新增 `VideoCommand::SetCanvasAspect` / `VideoCommand::SetSubtitleLayout`。
+- 依赖升到 liberika `v0.4.0`。
+
 ## [0.3.3] - 2026-12-09
 
 **引擎改成自驱动出帧（推模型），输出帧率可选，新增 Android 桥接。**

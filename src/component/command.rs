@@ -31,6 +31,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use erika::core::SubtitleLayout;
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 
 use crate::ErikaPlayer;
@@ -118,6 +119,11 @@ pub enum VideoCommand {
     SetDanmakuOffset(i64),
     /// 清空所有弹幕轨。
     ClearDanmaku,
+    /// 画布（导出/出帧）的目标宽高比（`None` = 跟片源）。设了比例字幕自动切到
+    /// `Output`（进黑边），回到 `None` 自动恢复 `Picture`；Android 只有字幕那一步。
+    SetCanvasAspect(Option<f32>),
+    /// 字幕坐标空间：`Picture`（相对视频矩形）或 `Output`（整块输出画布，含黑边）。
+    SetSubtitleLayout(SubtitleLayout),
 }
 
 impl JsValue for VideoCommand {
@@ -160,6 +166,8 @@ pub(crate) fn dispatch(player: &ErikaPlayer, command: VideoCommand) {
         VideoCommand::RemoveDanmakuTrack(track) => player.danmaku().remove_track(track),
         VideoCommand::SetDanmakuOffset(offset) => player.danmaku().set_global_offset(offset),
         VideoCommand::ClearDanmaku => player.danmaku().clear(),
+        VideoCommand::SetCanvasAspect(aspect) => player.set_canvas_aspect(aspect),
+        VideoCommand::SetSubtitleLayout(layout) => player.subtitle().set_layout(layout),
     }
 }
 

@@ -188,11 +188,12 @@ impl NativeComponent for ErikaView {
         let width = (size.0 as f64 * scale).round().max(1.0) as u32;
         let height = (size.1 as f64 * scale).round().max(1.0) as u32;
 
-        // 和 Linux 同一套几何（`export_size`）：引擎只渲染视频比例的那块内接矩形。
+        // 和 Linux 同一套几何（`export_size`）：默认渲染视频比例的那块内接矩形；
+        // 设了画布比例（`ErikaPlayer::set_canvas_aspect`）就按固定比例、内部留黑。
         // Windows 上这个值还有第二个作用 —— 引擎线程拿它去 attach/resize 出图面
         // （见 `core/engine/render.rs::ensure_win_surface`），所以快照本身就是内接矩形大小，
         // 弹幕/字幕的排版视口也跟 Linux 的 `PlayRes` 一致。
-        let aspect = source.video_aspect();
+        let aspect = source.aspect().or(source.video_aspect());
         let export = export_size(aspect, width, height);
 
         source.set_canvas_size(CanvasSize { export, scale });

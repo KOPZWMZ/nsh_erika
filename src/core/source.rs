@@ -100,7 +100,12 @@ pub(crate) fn fit_size(aspect: Option<f32>, width: f32, height: f32) -> (f32, f3
 
 /// 引擎出帧尺寸（物理像素，取整）。
 ///
-/// 就是画布内接视频比例后的尺寸，**不再按像素数封顶** —— 4K 窗口就按 4K 出帧。
+/// 就是画布内接**目标比例**后的尺寸，**不再按像素数封顶** —— 4K 窗口就按 4K 出帧。
+///
+/// 目标比例默认是视频自己的比例（导出帧不含黑边）；设置了
+/// [`ErikaPlayer::set_canvas_aspect`](crate::ErikaPlayer::set_canvas_aspect) 之后
+/// 就是那个固定比例（如 4:3 / 16:9），视频在导出帧内部内接、多出来的留黑 ——
+/// 配合 `SubtitleLayout::Output` 字幕就能落进黑边里。
 pub(crate) fn export_size(aspect: Option<f32>, width: u32, height: u32) -> (u32, u32) {
     let (width, height) = fit_size(aspect, width as f32, height as f32);
     (
@@ -395,12 +400,18 @@ impl Default for CanvasSize {
 pub(crate) struct Canvas {
     /// 画布 + 导出尺寸 + DPI。低频，用锁。
     pub(crate) size: Arc<Mutex<CanvasSize>>,
+    /// 目标画布宽高比（`None` = 跟片源）。引擎写、平台控件读：控件按它算
+    /// [`export_size`]，导出帧里因此带黑边。
+    ///
+    /// Android 不写它（画布就是元素盒子，没有导出几何）。
+    aspect: Arc<Mutex<Option<f32>>>,
 }
 
 impl Canvas {
     pub(crate) fn new() -> Self {
         Self {
             size: Arc::new(Mutex::new(CanvasSize::default())),
+            aspect: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -410,6 +421,13 @@ impl Canvas {
     pub(crate) fn has_size(&self) -> bool {
         let canvas_size = self.size();
         canvas_size.export.0 > 0 && canvas_size.export.1 > 0
+    }
+    pub(crate) fn aspect(&self) -> Option<f32> {
+        *self.aspect.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn set_aspect(&self, aspect: Option<f32>) {
+        *self.aspect.lock().unwrap_or_else(|p| p.into_inner()) = aspect;
     }
 }
 
@@ -478,6 +496,11 @@ impl ViewSource {
     pub(crate) fn video_aspect(&self) -> Option<f32> {
         let (width, height) = self.frames.video_size()?;
         (width > 0 && height > 0).then(|| width as f32 / height as f32)
+    }
+
+    /// 目标画布宽高比（`None` = 跟片源）。控件算 [`export_size`] 时优先用它。
+    pub(crate) fn aspect(&self) -> Option<f32> {
+        self.canvas.aspect()
     }
 
     /// 控件侧导入 dma-buf 失败时调：告诉引擎本机出不了帧（引擎据此停止导出、写进状态）。
@@ -631,3 +654,28 @@ impl PartialEq for ViewSource {
     }
 }
 impl Eq for ViewSource {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_size_uses_the_target_aspect() {
+        // 16:9 画布里放 4:3 目标 → 导出画布 1440×1080（左右留黑）
+        assert_eq!(export_size(Some(4.0 / 3.0), 1920, 1080), (1440, 1080));
+        // 不设比例 / 设成源比例 → 视频自己铺满
+        assert_eq!(export_size(Some(16.0 / 9.0), 1920, 1080), (1920, 1080));
+        // 非法比例 → fit_size 的兜底：整框
+        assert_eq!(export_size(Some(f32::NAN), 1920, 1080), (1920, 1080));
+    }
+
+    #[test]
+    fn canvas_aspect_round_trips() {
+        let canvas = Canvas::new();
+        assert_eq!(canvas.aspect(), None);
+        canvas.set_aspect(Some(4.0 / 3.0));
+        assert_eq!(canvas.aspect(), Some(4.0 / 3.0));
+        canvas.set_aspect(None);
+        assert_eq!(canvas.aspect(), None);
+    }
+}

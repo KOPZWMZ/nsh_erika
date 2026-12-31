@@ -9,6 +9,7 @@
 //! | 外观 | [`SubtitleTextStyle`] | 字体 / 颜色 / 字形 / 描边 / 阴影 / 缩放 + 覆盖开关 | ✅ | libass 重排当前字幕 |
 //! | 版面 | [`SubtitlePlacement`] | 对齐 + 三个边距 | ✅ | 同上 |
 //! | 延迟 | 直接一个 `i64` | 字幕整体早/晚多少微秒 | ✅ | 只挪时间轴 |
+//! | 坐标空间 | [`SubtitleLayout`] | 相对内接后的视频矩形，还是整块输出画布（含黑边） | ✅ | 重排当前字幕 |
 //!
 //! 三条要记住的:
 //!
@@ -22,6 +23,7 @@
 //!    (`subtitle_delay_micros` / `subtitle_style` 有),封了也没法给面板初值 ——
 //!    真要调请走 [`ErikaPlayer::call`](super::ErikaPlayer::call),等上游补 getter 再封。
 
+use erika::core::SubtitleLayout;
 use erika::subtitle::SubtitleStyleConfig;
 
 use super::ErikaPlayer;
@@ -98,6 +100,16 @@ impl ErikaSubtitle {
     pub fn set_delay(&self, delay_micros: i64) {
         self.player.send_subtitle(SubtitleCmd::Delay(delay_micros));
     }
+
+    /// 字幕**坐标空间**：`Picture`（默认，相对内接后的视频矩形）或 `Output`
+    /// （整块输出画布，**包括黑边**）。
+    ///
+    /// 通常不用手动调：[`ErikaPlayer::set_canvas_aspect`](super::ErikaPlayer::set_canvas_aspect)
+    /// 设了比例就自动切 `Output`，回到 `None` 恢复 `Picture`。这个方法用来在不动画布
+    /// 比例时单独改，或覆盖自动设定。上游会重排当前字幕并刷新 overlay，暂停时也会重出一帧。
+    pub fn set_layout(&self, layout: SubtitleLayout) {
+        self.player.send_subtitle(SubtitleCmd::Layout(layout));
+    }
 }
 
 /// 字幕设置的快照。
@@ -112,15 +124,22 @@ pub struct SubtitleSnapshot {
     pub placement: SubtitlePlacement,
     /// 字幕延迟(微秒,正 = 晚出)。
     pub delay_micros: i64,
+    /// 字幕坐标空间：`Picture` = 相对视频矩形（默认），`Output` = 整块输出画布（含黑边）。
+    pub layout: SubtitleLayout,
 }
 
 impl SubtitleSnapshot {
     /// 从上游整包样式 + 延迟拼出快照(引擎发布时用)。
-    pub(crate) fn from_parts(style: &SubtitleStyleConfig, delay_micros: i64) -> Self {
+    pub(crate) fn from_parts(
+        style: &SubtitleStyleConfig,
+        delay_micros: i64,
+        layout: SubtitleLayout,
+    ) -> Self {
         Self {
             style: SubtitleTextStyle::from(style),
             placement: SubtitlePlacement::from(style),
             delay_micros,
+            layout,
         }
     }
 }
@@ -139,10 +158,11 @@ mod tests {
             ..Default::default()
         };
 
-        let snapshot = SubtitleSnapshot::from_parts(&upstream, 250_000);
+        let snapshot = SubtitleSnapshot::from_parts(&upstream, 250_000, SubtitleLayout::Output);
         assert_eq!(snapshot.style.font_size, 72.0);
         assert_eq!(snapshot.placement.alignment, 8);
         assert_eq!(snapshot.placement.margin_left, 10);
         assert_eq!(snapshot.delay_micros, 250_000);
+        assert_eq!(snapshot.layout, SubtitleLayout::Output);
     }
 }

@@ -1,4 +1,4 @@
-//! `SubtitleCmd`:字幕样式(外观 / 版面)与延迟。
+//! `SubtitleCmd`:字幕样式(外观 / 版面) / 延迟 / 坐标空间。
 //!
 //! 上游的字幕样式是**一个整包**(`SubtitleStyleConfig`)+ 一个整包 setter,
 //! 没有"只改一个字段"的 API —— 所以和弹幕一样在引擎侧做读改写:
@@ -9,15 +9,17 @@
 
 use erika::subtitle::SubtitleStyleConfig;
 
+use actor_lite::ActorContext;
+
 use super::ErikaEngine;
 use crate::core::cmd::SubtitleCmd;
 
 impl ErikaEngine {
     /// 字幕命令的总入口。
     ///
-    /// 不用 `ctx`:这一族**没有失败路径**(两个 setter 都返回 `()`,上游自己在相等时短路),
-    /// 所以不需要 `fail`。加新命令时如果会失败,记得把 `ctx` 一起带上。
-    pub(super) fn on_subtitle(&mut self, cmd: SubtitleCmd) {
+    /// 样式 / 延迟两个 setter 都返回 `()`,上游自己在相等时短路;只有
+    /// [`SubtitleCmd::Layout`] 会返回 `Result`(渲染器可能不支持),失败走 `fail`。
+    pub(super) fn on_subtitle(&mut self, cmd: SubtitleCmd, ctx: &ActorContext<Self>) {
         match cmd {
             SubtitleCmd::TextStyle(style) => {
                 self.write_subtitle_style(|current| style.apply(current))
@@ -26,6 +28,13 @@ impl ErikaEngine {
                 self.write_subtitle_style(|current| placement.apply(current))
             }
             SubtitleCmd::Delay(delay_micros) => self.presenter.set_subtitle_delay(delay_micros),
+            SubtitleCmd::Layout(layout) => {
+                if let Err(e) = self.presenter.set_subtitle_layout(layout) {
+                    self.fail(ctx, format!("set_subtitle_layout: {e}"));
+                }
+                // 暂停时也要把新布局画出来（上游会刷新 overlay，但出帧仍要我们触发）。
+                self.content_index = None;
+            }
         }
     }
 

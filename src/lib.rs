@@ -212,11 +212,13 @@ pub mod danmaku {
     pub use ::erika::danmaku::DanmakuLayoutConfig;
     pub use ::erika::danmaku::{DanmakuShadowStyle, DanmakuTrackInfo};
 }
-/// 字幕：控制句柄 + 状态快照 + 外观 / 版面 / 延迟。
+/// 字幕：控制句柄 + 状态快照 + 外观 / 版面 / 延迟 / 坐标空间。
 pub mod subtitle {
     pub use crate::core::player::{
         ErikaSubtitle, SubtitleOverrides, SubtitlePlacement, SubtitleSnapshot, SubtitleTextStyle,
     };
+    /// 字幕坐标空间：`Picture`（相对视频矩形，默认）或 `Output`（整块输出画布，含黑边）。
+    pub use ::erika::core::SubtitleLayout;
     pub use ::erika::subtitle::SubtitleTrackConfig;
 }
 
@@ -258,6 +260,8 @@ pub mod simple {
         VideoTrack, VideoTrackKind,
     };
     pub use crate::component::media::MediaSource;
+    /// 字幕坐标空间（[`VideoCommand::SetSubtitleLayout`] 的参数）。
+    pub use ::erika::core::SubtitleLayout;
 }
 
 /// 句柄侧的事件流：上游离散事件的转发 + 三条订阅出口。

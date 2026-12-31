@@ -9,6 +9,8 @@
 
 use actor_lite::ActorContext;
 
+use erika::core::SubtitleLayout;
+
 use super::ErikaEngine;
 use crate::core::cmd::SettingsCmd;
 
@@ -33,6 +35,45 @@ impl ErikaEngine {
                     p.select_subtitle_track(id)
                 })
             }
+            SettingsCmd::CanvasAspect(aspect) => {
+                // 画布比例和字幕坐标空间是**一个旋钮**：设了比例（有黑边）字幕就
+                // 按整块输出画布排（`Output`），回到 `None`（跟片源、无黑边）恢复 `Picture`。
+                // 之后仍可调 `ErikaSubtitle::set_layout` 手动覆盖。
+                //
+                // 只有 Linux / Windows 有导出几何（控件按比例算 `export_size`）；**Android
+                // 没有**（画布就是元素盒子），所以那边这个开关只剩字幕坐标空间这一步。
+                #[cfg(not(target_os = "android"))]
+                {
+                    self.canvas.set_aspect(aspect);
+                    // 暂停时也要重出一帧：先清内容序号让下一拍出一帧（把新尺寸带回控件），
+                    // 控件按新比例算出的 `CanvasSize` 再让 `export_changed()` 补一帧。
+                    self.content_index = None;
+                }
+                let layout = canvas_layout(aspect);
+                self.control(ctx, "set_subtitle_layout", move |p| {
+                    p.set_subtitle_layout(layout)
+                });
+            }
         }
+    }
+}
+
+/// 画布比例 → 默认的字幕坐标空间：有黑边（`Some`）就用整块输出画布，否则跟视频矩形。
+fn canvas_layout(aspect: Option<f32>) -> SubtitleLayout {
+    if aspect.is_some() {
+        SubtitleLayout::Output
+    } else {
+        SubtitleLayout::Picture
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canvas_aspect_drives_the_default_subtitle_layout() {
+        assert_eq!(canvas_layout(Some(4.0 / 3.0)), SubtitleLayout::Output);
+        assert_eq!(canvas_layout(None), SubtitleLayout::Picture);
     }
 }

@@ -756,8 +756,8 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "erika"
-version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?branch=main#422de908b97eb47fb17789f3671fde4742c27c31"
+version = "0.4.0"
+source = "git+https://github.com/AimesSoft/liberika?tag=v0.4.0#d943c8eef9fdf636f48e9db7260e488f768c9238"
 dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
@@ -788,6 +788,7 @@ dependencies = [
  "pkg-config",
  "png 0.17.16",
  "pollster",
+ "quick-xml",
  "regex",
  "reqwest",
  "rustc-hash 2.1.3",
@@ -802,12 +803,14 @@ dependencies = [
  "wasm-bindgen",
  "wgpu",
  "windows",
+ "windows-core",
+ "windows-version",
 ]
 
 [[package]]
 name = "erika_ffmpeg_sys"
-version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?branch=main#422de908b97eb47fb17789f3671fde4742c27c31"
+version = "0.4.0"
+source = "git+https://github.com/AimesSoft/liberika?tag=v0.4.0#d943c8eef9fdf636f48e9db7260e488f768c9238"
 dependencies = [
  "bindgen 0.72.1",
  "libc",
@@ -816,8 +819,8 @@ dependencies = [
 
 [[package]]
 name = "erika_plugin"
-version = "0.3.9"
-source = "git+https://github.com/AimesSoft/liberika?branch=main#422de908b97eb47fb17789f3671fde4742c27c31"
+version = "0.4.0"
+source = "git+https://github.com/AimesSoft/liberika?tag=v0.4.0#d943c8eef9fdf636f48e9db7260e488f768c9238"
 dependencies = [
  "regex",
  "serde",
@@ -2207,7 +2210,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-app-erika-demo-danmaku"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nsh-base",
  "nsh-core",
@@ -2220,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-app-erika-demo-handle"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nsh-base",
  "nsh-core",
@@ -2233,7 +2236,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-app-erika-demo-lifecycle"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nsh-base",
  "nsh-core",
@@ -2246,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-app-erika-demo-props"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "nsh-base",
  "nsh-core",
@@ -2337,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-erika"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "actor-lite",
  "bytemuck",
@@ -2355,7 +2358,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-erika-demo-common"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "env_logger",
  "nsh-base",
@@ -3020,6 +3023,15 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "quick-xml"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "quinn"
@@ -4470,7 +4482,7 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "29.0.3"
-source = "git+https://github.com/AimesSoft/liberika?branch=main#422de908b97eb47fb17789f3671fde4742c27c31"
+source = "git+https://github.com/AimesSoft/liberika?tag=v0.4.0#d943c8eef9fdf636f48e9db7260e488f768c9238"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -4752,6 +4764,15 @@ name = "windows-threading"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
+dependencies = [
+ "windows-link",
+]
+
+[[package]]
+name = "windows-version"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4060a1da109b9d0326b7262c8e12c84df67cc0dbc9e33cf49e01ccc2eb63631"
 dependencies = [
  "windows-link",
 ]
