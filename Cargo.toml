@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 # native component 的 `set_prop` / `emit` 用到的 JSON 类型与元素 API。
-nsh-core = "0.11.1"
+nsh-core = { workspace = true }
 log = "0.4"
 serde_json = "1"
 actor-lite = "0.1.2"
@@ -36,14 +36,14 @@ erika = { git = "https://github.com/AimesSoft/liberika", tag = "v0.4.0", feature
 escape-hatch = []
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "0.11.1", default-features = false }
+nsh-platform-linux = { workspace = true }
 wgpu-hal = "=29.0.3"
 bytemuck = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.11.1", default-features = false }
+nsh-platform-windows = { workspace = true }
 [target.'cfg(target_os = "android")'.dependencies]
-nsh-platform-android = { version = "0.11.1", default-features = false }
+nsh-platform-android = { workspace = true }
 # 注意 crate 名：nsh 的 Android 后端自称 `nsh`（`use nsh::jni::…`），所以这里用
 # `package` 改键名，写法和 Linux / Windows 那两个 `nsh-platform-*` 不同。
 [dev-dependencies]
@@ -99,6 +99,15 @@ members = [
     "examples/demo_handle",
     "examples/demo_danmaku",
 ]
+
+[workspace.dependencies]
+# 升级 nsh 只改这一处（根 package、demo_common、四个 demo 都用 workspace = true 继承）。
+nsh-core = "0.12"
+nsh-base = "0.12"
+nsh-platform-linux = { version = "0.12", default-features = false }
+nsh-platform-macos = { version = "0.12", default-features = false }
+nsh-platform-windows = { version = "0.12", default-features = false }
+nsh-platform-android = { version = "0.12", default-features = false }
 
 # Cargo **不会**把依赖仓库里的 `[patch.crates-io]` 传下来 —— 外部消费者必须自己写一份
 # （liberika `docs/linux.zh.md`「仓库外的 Cargo workspace」）。Linux 的 Vulkan 直接导入要
