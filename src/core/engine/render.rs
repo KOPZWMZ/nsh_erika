@@ -1,4 +1,4 @@
-//! 出帧:显示端敲门,内容帧序号决定,门禁看"有没有人接"。
+//! 出帧:显示端敲门,上限 16ms(≈62.5Hz;Android 再加内容帧序号),门禁看"有没有人接"。
 //!
 //! 三个平台**同一条路**:宿主每显示帧敲 `DisplayTick` → `content_due()` 判到点 → 过门禁
 //! → 渲一帧 → 发布进帧槽。
@@ -6,13 +6,14 @@
 //!
 //! | | 怎么导出这一帧 | 门禁 |
 //! |---|---|---|
-//! | Linux | `export_frame_dmabuf`(线性 dma-buf) | 无 —— 总是渲 |
+//! | Linux | `export_frame_dmabuf`(线性 dma-buf) | 无 —— 过了 16ms 上限就渲 |
 //! | Windows | `ensure_win_surface` + `render_tick`(`MISC_SHARED` 快照) | 有控件接货(`has_waker`) |
 //! | Android | `render_tick` 直画 `ANativeWindow` | 窗口挂着(`surface_metrics`) |
 //!
 //! **没有人"要帧"**:宿主(GTK tick / NSH 的 `draw` / Choreographer)只负责**每显示帧敲一次门**
-//! (`ErikaCmd::DisplayTick`)。要不要渲由引擎的 `content_due()` 判:媒体时间跨过新的
-//! 内容帧序号才渲一帧 —— 所以"驱动 60、渲染 25"不需要任何帧率设置。
+//! (`ErikaCmd::DisplayTick`)。要不要渲由引擎的 `content_due()` 判:**上限 16ms**(≈62.5Hz,
+//! 所有平台;120Hz 的显示器也拦在 60 出头);Android 再加一道**内容帧序号**(那边弹幕是独立层,
+//! 视频按内容节奏走就够) —— Linux / Windows 是引擎合成弹幕,过了上限就出。
 //!
 //! 顺带:`export_frame_dmabuf` / `render_tick` 同时也是**音频消费泵**,所以"帧节拍"
 //! 就是"音频节拍" —— 没有独立的音频节拍了。

@@ -1,16 +1,17 @@
-//! 进度节拍（`Schedule` / `Tick`）。
+//! 节拍（`Schedule` / `Tick`）。三个各管一件事：
 //!
-//! ⚠️ **出帧不归这里管**。什么时候渲一帧由引擎的 `content_due()` 决定：
-//! 「媒体时间 ÷ 内容帧间隔」的整数商变没变 —— 没有设置、没有墙钟 deadline、
-//! 没有相位（见 `engine.rs` 的 `content_due` 与 `content_index`）。
+//! | 节拍 | 周期 | 干什么 |
+//! |---|---|---|
+//! | `progress` | 100ms | 进度采样（纯给 UI 读位置） |
+//! | `audio` | 50ms | 音频泵的兜底（没有画面时也在泵） |
+//! | `frame` | 16ms | **出帧上限**（≈62.5Hz） |
 //!
-//! 这里只剩一件事：**进度采样**（10Hz），纯给 UI 读位置用的，和画面节奏无关。
+//! 什么时候该渲一帧的**内容**判据不在这里（`engine.rs::content_due`）：Android 按内容帧
+//! 序号（那边弹幕是独立层，视频按内容节奏走就够），Linux / Windows 是引擎合成弹幕，只要
+//! 过了上限就出 —— 显示端按 vsync 敲门（120Hz 显示器就是每秒 120 次 `DisplayTick`），
+//! 上限（16ms）把它们拦住。
 //!
-//! 为什么进度还用墙钟 `Tick`：它是"每 100ms 采一次位置"的**时间采样**，
-//! 天然属于墙钟；而画面时机已经交给显示端（每格敲一次门）+ 内容序号。
-//!
-//! ⚠️ 合成模式下弹幕速率 = 内容帧速率（弹幕和视频在同一块 surface 里）。
-//! 想要"视频按内容 + 弹幕 60"，需要独立弹幕层，而不是任何帧率设置。
+//! ⚠️ 合成模式下弹幕速率 = 出帧速率。想要"视频按内容 + 弹幕 60"，用独立弹幕层。
 
 use std::time::{Duration, Instant};
 
@@ -22,9 +23,23 @@ const EARLY: Duration = Duration::from_millis(10); // 可以接受的提前量
 /// 50ms（20Hz）足够，也不需要和任何设置挂钩。
 pub const AUDIO: Duration = Duration::from_millis(50);
 
+/// 出帧上限（所有平台）：**16ms ≈ 62.5 帧/秒**（不是精确的 16.667ms/60 帧）。
+///
+/// 显示端按 vsync 敲门 —— 120Hz 的显示器就是每秒 120 次 `DisplayTick`；这里把出帧夹住。
+///
+/// 为什么留 ~0.67ms 的余量而不是写 16.667：vsync 回调带抖动、面板的实际帧周期也不准
+/// （60Hz 面板实测 16.60~16.66ms，60.24Hz 的 16.6），严格 16.667 会把这些"差一点点"的
+/// tick 全判掉 —— 抖 ±0.2ms 就把 60 打到 ~45。用 16ms 则 60Hz / 60.24Hz 都每拍命中。
+/// 代价：120Hz 上不是严格 2:1，平均 62.5 帧、偶尔夹一个 8.33ms 的间隔。
+///
+/// **必须是相位累加的 [`Tick`]**，不能用"距上一帧多久"：后者在 120Hz 的 tick 网格上
+/// 量到 16.6ms 就跳到第 3 格（≈41Hz），而且一直歪下去。
+pub const FRAME_CAP: Duration = Duration::from_millis(16);
+
 pub(super) struct Schedule {
     pub(super) audio: Tick,
     pub(super) progress: Tick, // 100ms
+    frame: Tick,               // 16ms：出帧上限（≈62.5Hz）
 }
 
 impl Schedule {
@@ -38,6 +53,7 @@ impl Schedule {
         Self {
             audio: Tick::new(AUDIO),
             progress: Tick::new(PROGRESS_EVERY),
+            frame: Tick::new(FRAME_CAP),
         }
     }
 
@@ -65,13 +81,23 @@ impl Schedule {
     pub(super) fn progress_advance(&mut self) {
         self.progress.mark()
     }
+    /// 到 16ms（≈62.5Hz）上限了没有。**不带自带的 [`EARLY`]** —— 那 10ms 是给 10Hz
+    /// 采样用的，用在这儿 `8.33 + 10 > 16`，120Hz 的 tick 会全部通过；`FRAME_CAP` 自己
+    /// 已经留了 0.67ms 的余量。
+    pub(super) fn frame_due(&self) -> bool {
+        self.frame.due_at(Instant::now())
+    }
+    /// 真出完这一帧之后才调（在 `run` 里 `pump_frame()` 之后，和 `audio_reset` 同处）。
+    pub(super) fn frame_mark(&mut self) {
+        self.frame.mark()
+    }
 }
 /// 一个**节拍**：按固定周期回答"到点没有"，周期可以中途改。
 ///
 /// 它**不调度、不唤醒** —— 驱动者是引擎循环(`run`)：循环睡到它的 deadline
 /// （或者被命令叫醒），醒来后问一句"到点没有"。所以：
 ///
-/// - 现在只有**一个** `Tick`（进度 10Hz）；出帧不走 `Tick`，走内容序号；
+/// - 三个 `Tick`：进度 10Hz / 音频 20Hz / 出帧上限 16ms（还有内容序号判据在 `engine.rs`）；
 /// - 到点判断只是一次比较，不产生额外唤醒。
 ///
 /// ## 为什么是"计划时间累加"而不是"距上次干活多久"
@@ -180,5 +206,55 @@ mod tests {
         assert!(tick.due_at(late));
         tick.mark_at(late);
         assert!(!tick.due_at(late + Duration::from_millis(16)));
+    }
+
+    #[test]
+    fn the_frame_cap_keeps_a_120hz_tick_grid_at_about_60() {
+        // 显示端 120Hz：每 8.33ms 一次 `DisplayTick`。16ms 的上限 → 平均 62.5 帧/秒
+        // （间隔 1~2 格，偶尔一个 8.33ms）。
+        // 用"距上一帧多久"来夹会在这里掉到 41Hz（量到 16.6ms 差 0.1ms 就跳到第 3 格，
+        // 而且一直歪下去），所以必须是相位累加。
+        let mut tick = Tick::new(FRAME_CAP);
+        let grid = Duration::from_nanos(8_333_333);
+        let start = Instant::now();
+        let mut hits = Vec::new();
+        for index in 0..240u32 {
+            let now = start + grid * index;
+            if tick.due_at(now) {
+                tick.mark_at(now);
+                hits.push(index);
+            }
+        }
+        let gaps: Vec<u32> = hits.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(
+            gaps.iter().all(|gap| *gap == 1 || *gap == 2),
+            "120Hz 的 tick 网格上间隔只能是 1 或 2 格：{gaps:?}"
+        );
+        // 16ms 的上限 = 62.5 帧/秒（留了抖动余量，不是精确 60）：2 秒约 125 帧。
+        let fps = hits.len() as f64 / 2.0;
+        assert!(
+            (60.0..=62.5).contains(&fps),
+            "120Hz 上应夹在 60~62.5fps，实际 {fps}"
+        );
+    }
+
+    #[test]
+    fn the_frame_cap_survives_vsync_jitter() {
+        // 60Hz 面板的 vsync 回调带抖动（实测 ±0.2ms）：若上限写死 16.667ms，这些"差一点点"
+        // 的 tick 全被判掉，60 直接掉到 ~45（一半是 2 格间隔）；16ms 的余量就足够一拍不丢。
+        let mut tick = Tick::new(FRAME_CAP);
+        let start = Instant::now();
+        let mut now = start;
+        let mut hits = 0;
+        for index in 0..600u32 {
+            if tick.due_at(now) {
+                tick.mark_at(now);
+                hits += 1;
+            }
+            // ±0.3ms 交替抖动
+            let wobble = if index % 2 == 0 { -300_000i64 } else { 300_000 };
+            now += Duration::from_nanos((16_666_667i64 + wobble) as u64);
+        }
+        assert_eq!(hits, 600, "60Hz 带抖动时不该丢拍");
     }
 }

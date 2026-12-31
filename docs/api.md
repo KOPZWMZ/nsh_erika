@@ -3,10 +3,11 @@
 库对外的全部东西就三块：**一个句柄**（`ErikaPlayer`）、**一块画面**（`erika_video()`）、
 **两个附加句柄**（弹幕 / 字幕）。**原生控件**的 prop 表只有 `source`（帧源号）；
 控制面有两条路：句柄方法（全能力），或者画面元素自己的 props（`src` / `playing` /
-`volume` / `muted` / `rate` / `frame_rate`，引擎由组件建、也由组件销毁）。
+`volume` / `muted` / `rate`，引擎由组件建、也由组件销毁）。
 
-出帧是**引擎自驱**的（推模型）：节拍在引擎里（`FrameRate` 决定多久一帧），宿主只负责把最新
-一帧取走画上去 —— 没有"宿主来要帧"这一步。
+出帧是**引擎自驱**的（推模型）：宿主每显示帧敲一次门（`DisplayTick`），引擎自己判该不该渲
+（**上限 16ms ≈ 62.5Hz**；Android 另加一道内容帧序号），宿主只负责把最新一帧取走画上去 ——
+没有"宿主来要帧"这一步。
 
 谁负责关机只有一条规则：**引擎归组件**。组件创建或认领引擎，卸载即销毁 ——
 页面拿到的句柄只有"使用权"（见「生命周期与线程」）。
@@ -147,7 +148,7 @@ nsh_erika::erika_video_for(player.clone())   // = erika_video().bind_player(play
   **手写 `native(...)` 走不通**：号是 `pub(crate)` 的，`erika_video()` 是唯一入口。
 
 **props 的三种写法**（`src` / `bind_player` / `playing` / `muted` / `volume` / `rate` /
-`frame_rate` / `command`）：
+`command`）：
 
 | 写法 | 含义 |
 |---|---|
@@ -172,15 +173,16 @@ player.seek(Duration::from_secs(30)); // 跳转
 player.set_volume(0.8);               // 0.0..=1.0（f32）
 player.set_muted(true);               // 静音（**不改变** volume）
 player.set_rate(1.5);                 // 倍速
-player.set_frame_rate(FrameRate::Fps60); // 输出帧率（Auto 跟源 / 30 / 60）
 ```
 
 - 这些方法**都是立即返回**的：命令进引擎的队列，引擎在自己的线程里处理。
 - `open` 换片时旧画面会被作废（帧槽清空），控件下一帧自己撤掉上一张图。
 - `stop()` 之后 `play()` 可以直接续上：媒体没关，不需要重新 `open`。
-- **输出帧率**只动引擎的出帧节拍，不动解码侧：`Auto` 跟容器声明的源帧率（24fps 的片子就 24），
-  `Fps30` / `Fps60` 是固定目标（也是上限，宿主刷新率低于它时会被宿主限制）。合成模式下
-  **弹幕帧率 = 输出帧率**；要"视频 24 + 弹幕 60"得用独立弹幕层 `danmaku_layer`。
+- **出帧节奏**没有可调项：所有平台都按 vsync 敲门，引擎**最多 16ms 一帧（≈62.5Hz）**（120Hz 的
+  显示器也拦在 60 出头；留 0.67ms 余量是为了 vsync 抖动不掉帧）。Android 另有一道
+  **内容帧序号**（那边弹幕是独立层，视频按内容帧率走就够）；Linux / Windows 是**引擎合成
+  弹幕**，过了上限就出。合成模式下**弹幕帧率 = 出帧帧率**；
+  要"视频按内容 + 弹幕 60"得用独立弹幕层 `danmaku_layer`。
 - **没有媒体时 `play` / `pause` / `seek` / `stop` 全是安全的 no-op**（不报错）：
   没有片源只是"还没有东西可做"，不是失败。`status.error` 只装真正的失败
   （`open` 失败、解码 / 音频错误、出帧路径不可用）—— 否则组件挂载时那条声明式意图
@@ -267,7 +269,6 @@ erika_video().src(uri).command(move || command.get())
 | `status()` | `state::ErikaStatus`：音量 / 静音 / 弹幕字幕配置 / `error` | 引擎（**命令侧快照**） |
 | `volume()` / `is_muted()` | `status()` 里那两个字段的便捷读法（音量是 **f32**，比较用容差） | 同上 |
 | `last_error()` | `status().error` 的快捷方式 | 同上 |
-| `frame_rate()` | 当前输出帧率设置 | 引擎状态 |
 | `frame_counters()` | `video::FrameCounters`：`decoded`（真解出的帧）/ `rendered`（引擎出帧次数）/ `presented`（真上屏次数）+ `wasted()`。**单调递增不清零**，速率自己差分 | 引擎 |
 | `video_size()` | 视频原始宽高（宿主按比例摆画面用；Android 必须用） | 直连 |
 | `canvas_size()` | 画布/导出尺寸（物理像素，决定出帧分辨率与字幕排版视口）；`None` = 还没算出来 / Android 没有导出几何 | 共享几何 |
@@ -304,7 +305,8 @@ danmaku.clear();
 let snapshot = danmaku.state();                  // 面板初始值：轨道、paint/text/placement/density/filter
 ```
 
-- 弹幕**和视频在同一张纹理**里（erika 渲染时合成），所以出帧频率 = max(视频帧率, 弹幕平滑度)。
+- 弹幕**和视频在同一张纹理**里（erika 渲染时合成），所以出帧频率 = max(视频帧率, 弹幕平滑度)，
+  上限 16ms 一帧（见「控制」里的出帧节奏）。
 - 样式配置读 `danmaku::DanmakuSnapshot` 的**类型化视图**（`paint`/`text`/`placement`/`density`/
   `filter`）当初始值，别用 `default()`，否则会冲掉用户上次的设置。
 - 类型都在 `nsh_erika::danmaku::` 下（`DanmakuPaint` / `DanmakuText` / `DanmakuPlacement` /

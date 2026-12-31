@@ -293,9 +293,14 @@ impl ErikaEngine {
         true
     }
 
-    /// 该渲一帧了没有 —— 按**内容自己的帧序号**判（只有 Android 的 vsync 模式用它）。
+    /// 该渲一帧了没有。两道判据：
     ///
-    /// 做法：把媒体时间切成 `frame_period()` 一格一格的"内容帧区间"，
+    /// 1. **出帧上限**（所有平台，`schedule::FRAME_CAP` = 16ms ≈ 62.5Hz）：显示端按 vsync
+    ///    敲门 —— 120Hz 的显示器就是每秒 120 次 `DisplayTick`；`schedule` 的 `frame` 节拍拦住它们。
+    /// 2. **内容帧序号**，只有 Android 用（那边的弹幕是独立层，宿主按显示帧自己画，
+    ///    视频按内容的节奏走就够）。Linux / Windows 是**引擎合成弹幕**，过了第 1 条就出。
+    ///
+    /// 内容判据的做法：把媒体时间切成 `frame_period()` 一格一格的"内容帧区间"，
     /// `index = media / every`；**每个 index 只交一帧**，而且要等媒体时间越过
     /// `index × every + 余量` 才交（保证那一帧已被解码器交出来，避免 erika `Wait` 出重复帧）。
     ///
@@ -308,7 +313,10 @@ impl ErikaEngine {
     /// 代价：这是一种"按平均帧率切格子"的判据，**VFR（可变帧率）片源**会有轻微偏差
     /// （偶尔多等一格）。真遇到 VFR 再叠"用 `decoded_video_frames` 增量自校正"。
     fn content_due(&mut self) -> bool {
-        if cfg!(target_os = "linux") {
+        if !self.schedule.frame_due() {
+            return false; // 到 16ms 上限了，这一拍不出
+        }
+        if !cfg!(target_os = "android") {
             return true;
         }
         let every = self
@@ -432,6 +440,9 @@ impl ThreadActor for ErikaEngine {
                     self.fail(&ctx, reason);
                 }
                 self.schedule.audio_reset();
+                // 真出完这一帧之后才记上限那一拍（和 `audio_reset` 同一个位置）——
+                // 渲失败 / 本机没有出帧路径时不该提前把它吃掉。
+                self.schedule.frame_mark();
             }
             // 2) 音频
             if self.schedule.audio_due() {

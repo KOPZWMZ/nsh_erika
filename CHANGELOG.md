@@ -26,6 +26,16 @@
   props 路线新增 `VideoCommand::SetCanvasAspect` / `VideoCommand::SetSubtitleLayout`。
 - 依赖升到 liberika `v0.4.0`。
 
+### 变更
+
+- **出帧上限**：所有平台都按 vsync 敲门（`DisplayTick`），引擎**最多 16ms 一帧（≈62.5Hz）**
+  （120Hz 的显示器也一样；`schedule::FRAME_CAP` 相位累加的节拍，留 0.67ms 余量防 vsync 抖动）。
+  **Android** 另有一道内容帧序号（那边的弹幕是独立层，视频按内容帧率走就够）；
+  **Linux / Windows** 是引擎合成弹幕，过了上限就出 —— Windows 之前误按内容帧率走
+  （弹幕只有 24fps），一并修了。
+- 清掉 `docs/api.md` 里过时的 `FrameRate` / `set_frame_rate` / `frame_rate` 描述
+  （那个 API 早前就删了）。
+
 ## [0.3.3] - 2026-12-09
 
 **引擎改成自驱动出帧（推模型），输出帧率可选，新增 Android 桥接。**
