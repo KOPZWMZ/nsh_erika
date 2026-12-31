@@ -209,6 +209,10 @@ pub(crate) enum CanvasCmd {
         size: (u32, u32),
         /// points → px 的倍率（Android 的 `density`）。
         scale: f64,
+        /// 宿主对**这块屏 / 这块面**的申报（HDR 资格、是否直通层……）—— erika 拿它
+        /// 协商输出模式：`Auto` 只有它说"能"才升 HDR10，否则回落 SDR 并记原因。
+        /// 见 `erika::SurfaceOutputCapabilities`。
+        caps: erika::SurfaceOutputCapabilities,
     },
     /// Android：窗口没了（`surfaceDestroyed` / 控件卸载）——`detach_surface`，
     /// 之后不再出帧，但音频照常泵（`render_tick` 没有 surface 时是安全的：它只跳过绘制）。

@@ -9,30 +9,32 @@
 //! | 我们的活儿 | 每 tick 要一帧、导入 dma-buf | 每帧打开共享纹理、`DrawBitmap` | 把窗口挂上 / 摘下（其余交给引擎） |
 //! | 帧载荷 | `DmabufFrame` | `SharedTexture` | **没有**（见 `android/frames.rs`） |
 //!
-//! # 为什么默认是 `TextureView` 而不是 `SurfaceView`
+//! # `SurfaceView`（默认）还是 `TextureView`
 //!
 //! 两者都能给出一个 `ANativeWindow`，但**上屏由谁负责**完全不同：
 //!
-//! | | `SurfaceView`（BLAST 层） | `TextureView`（默认） |
+//! | | `SurfaceView`（BLAST 层，**默认**） | `TextureView` |
 //! |---|---|---|
 //! | 合成方 | **我们自己**：不交新 buffer，就没有东西可 latch | 系统（视图树 / hwui） |
 //! | 我们渲得慢时 | **上屏速率跟着掉**（实测弱机 40/s，间隔 16.6/33.3 交替 → 内容时长被挤成 33/50/66ms） | 只是"内容刷新变慢"，上屏照常 |
 //! | 代价 | 无 | 多一次 GPU 合成、约多一帧延迟 |
 //! | HDR / 受保护内容 | 支持 | **不支持** |
 //!
-//! NSH 自己的两条路都是这个结论：`<video>` 用 `TextureView`（`VideoBox.java`），
-//! shader 帧也是把 `TextureView` 的 `Surface` 交给 libnsh（`Box.java`）；上游
-//! `erika_flutter` 同样 SDR 走 `TextureView`、HDR 才切 `SurfaceView`。
-//! 编译期开关是 [`SURFACE_VIEW_MODE`]：默认 `true`（`SurfaceView`，视频独占一层、
-//! 和 Yamby 同构）；改成 `false` 就退回 `TextureView`（视频进 app 窗口层、由系统合成）。
+//! 早先默认是 `TextureView`（NSH 自己的 `<video>` 用 `TextureView`（`VideoBox.java`）、
+//! shader 帧也把 `TextureView` 的 `Surface` 交给 libnsh（`Box.java`）；上游 `erika_flutter`
+//! 也是 SDR 走 `TextureView`、HDR 才切 `SurfaceView`）—— 那会儿怕的是"每格都渲"让
+//! SurfaceView 自锁在 2/3 速率；出帧判据换成内容帧序号（后来再加 60Hz 上限）之后那个
+//! 顾虑没有了，默认于是改成 `SurfaceView`（视频独占一层、和 Yamby 同构，**HDR 也要求它**）。
+//! 编译期开关是 [`SURFACE_VIEW_MODE`]：默认 `true`（`SurfaceView`）；改成 `false` 就退回
+//! `TextureView`（视频进 app 窗口层、由系统合成 —— HDR 随之不可用）。
 //!
 //! # 一次挂载的时序（Android 的全部复杂度都在这里）
 //!
 //! ```text
-//! 组件挂载 → 我们建 TextureView → NSH 把它塞进自己的视图树并布局
+//! 组件挂载 → 我们建 SurfaceView（默认）/ TextureView → NSH 把它塞进自己的视图树并布局
 //!   ├ set_prop("source", n)      → ViewSource::resolve(n)      （谁在播）
-//!   ├ onSurfaceTextureAvailable  → setDefaultBufferSize + new Surface → ANativeWindow
-//!   ├ onSurfaceTextureSizeChanged→ 像素尺寸                      （画多大）
+//!   ├ surfaceCreated / onSurfaceTextureAvailable → ANativeWindow
+//!   ├ surfaceChanged / onSurfaceTextureSizeChanged → 像素尺寸    （画多大）
 //!   └ 两个都齐了 → ViewSource::attach_surface(window, size, scale)
 //!                      ↓（crossbeam 通道，唯一顺序保证）
 //!                 引擎线程：presenter.attach_surface(PlatformSurface::Wgpu(..))
@@ -61,7 +63,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use nsh::jni::{
     JNIEnv,
-    objects::{GlobalRef, JObject, JObjectArray, JValue},
+    objects::{GlobalRef, JIntArray, JObject, JObjectArray, JValue},
 };
 use nsh::{ComponentContext, ComponentFactory, NativeComponent, proxy};
 use nsh_core::JsonValue;
@@ -147,6 +149,11 @@ struct Shared {
     scale: f64,
     /// 已经交给引擎的 `(窗口地址, 尺寸)`。**不拥有窗口**，只用来判断"要不要再发一次"。
     attached: Option<(usize, (u32, u32))>,
+    /// 宿主对这块屏 / 这块面的申报（HDR 资格、是否直通层…），随 attach 交给 erika。
+    ///
+    /// **建视图时探一次**、视图生命周期内不变（系统里改 HDR 开关要等下次 attach ——
+    /// 页面重挂 / 窗口变化才生效；DisplayListener 那条以后再说）。
+    caps: erika::SurfaceOutputCapabilities,
 }
 
 impl ErikaView {
@@ -181,6 +188,9 @@ impl ErikaView {
                 log::warn!("erika.video(android): setKeepScreenOn(true) 失败: {error}");
             }
             let density = density_of(env, &android_context)?;
+            // 这块屏 / 这块面能不能吃 HDR10：探一次，随 attach 交给 erika（它的输出模式
+            // 固定 `Auto`，靠这份申报决定升 HDR10 还是回落 SDR）。
+            lock(&shared).caps = output_capabilities_of(env, &android_context, kind);
             // 回调由 `java.lang.reflect.Proxy` 接住，落到 Rust（[`on_view`]），
             // 这样我们不用往 APK 里塞 Java 类。
             let interface: &[&str] = match kind {
@@ -644,21 +654,21 @@ fn sync(shared: &Arc<Mutex<Shared>>) {
         return;
     }
     // 只在这个小块里借 `window`：借出去期间不能写 `state.attached`。
-    let (addr, copy) = match state.window.as_ref() {
+    let (addr, copy, caps) = match state.window.as_ref() {
         None => return,
         Some(window) => {
             let addr = window.addr();
             if state.attached == Some((addr, (width, height))) {
                 return; // 这个窗口这个尺寸已经交过了
             }
-            (addr, window.acquire()) // 随命令移交的一份引用（命令是异步的）
+            (addr, window.acquire(), state.caps) // 随命令移交的一份引用（命令是异步的）
         }
     };
     state.attached = Some((addr, (width, height)));
     let scale = state.scale;
     drop(state); // 发命令不持锁
     log::info!("erika.video(android): attach {width}x{height} scale={scale} window={addr:#x}");
-    source.attach_surface(copy, (width, height), scale);
+    source.attach_surface(copy, (width, height), scale, caps);
 }
 
 /// 把窗口从引擎上**同步**摘下来（`surfaceDestroyed` / 控件销毁）。幂等。
@@ -710,6 +720,100 @@ fn density_of(env: &mut JNIEnv<'_>, context: &GlobalRef) -> nsh::jni::errors::Re
         )?
         .l()?;
     Ok(env.get_field(&metrics, "density", "F")?.f()? as f64)
+}
+
+/// 宿主对**这块屏 / 这块面**的 HDR 申报（`SurfaceOutputCapabilities`），随 attach 交出去。
+///
+/// erika 的输出模式固定 `Auto`：它靠 `extended_linear` 判"这块屏能不能吃 HDR10"、
+/// `direct_composition` 判"这块面是不是直通层"（`AutoOutput::eligible`），不够就回落
+/// SDR 并记一个 `fallback_reason`。探不到当不支持 —— 只记日志，不影响播放。
+fn output_capabilities_of(
+    env: &mut JNIEnv<'_>,
+    context: &GlobalRef,
+    kind: SurfaceKind,
+) -> erika::SurfaceOutputCapabilities {
+    use erika::SurfaceOutputCapabilities;
+    use erika::renderer::output::OutputFallbackReason as Reason;
+
+    if kind != SurfaceKind::Surface {
+        // `TextureView`：和 UI 同一层、由 hwui 合成 —— HDR10 要 opaque + 直通层，给不了。
+        return SurfaceOutputCapabilities {
+            direct_composition: false,
+            fallback_reason: Reason::HybridCompositionRequired,
+            ..Default::default()
+        };
+    }
+    let hdr10 = hdr10_supported(env, context);
+    SurfaceOutputCapabilities {
+        extended_linear: hdr10,
+        // `SurfaceView`：视频独占一层（BLAST），不经混合合成。
+        direct_composition: true,
+        // 0 = 系统自动（`Auto`→HDR10 用不到 headroom；`set_output_headroom` 是
+        // ExtendedLinear(scRGB) 才要的）。
+        desired_headroom: 0.0,
+        fallback_reason: if hdr10 {
+            Reason::None
+        } else {
+            Reason::DisplayHdrUnsupported
+        },
+    }
+}
+
+/// 这块屏能不能吃 HDR10：`Display.isHdr()`（**已经尊重**用户在系统里关掉的 HDR 类型）
+/// 且 `getHdrCapabilities().getSupportedHdrTypes()` 里有 `HDR_TYPE_HDR10`（= 2）。
+///
+/// 任何一步 JNI 失败都按"不支持"处理（`Auto` 会回落 SDR）—— 探测不该影响播放。
+fn hdr10_supported(env: &mut JNIEnv<'_>, context: &GlobalRef) -> bool {
+    // `android.view.Display.HDR_TYPE_HDR10`
+    const HDR_TYPE_HDR10: i32 = 2;
+
+    let probe = (|| -> nsh::jni::errors::Result<bool> {
+        // `Context.WINDOW_SERVICE`（常量值是 "window"）。
+        let service = env.new_string("window")?;
+        let manager = env
+            .call_method(
+                context.as_obj(),
+                "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[JValue::Object(&service)],
+            )?
+            .l()?;
+        let display = env
+            .call_method(
+                &manager,
+                "getDefaultDisplay",
+                "()Landroid/view/Display;",
+                &[],
+            )?
+            .l()?;
+        if !env.call_method(&display, "isHdr", "()Z", &[])?.z()? {
+            return Ok(false);
+        }
+        let capabilities = env
+            .call_method(
+                &display,
+                "getHdrCapabilities",
+                "()Landroid/view/Display$HdrCapabilities;",
+                &[],
+            )?
+            .l()?;
+        let types = JIntArray::from(
+            env.call_method(&capabilities, "getSupportedHdrTypes", "()[I", &[])?
+                .l()?,
+        );
+        let len = env.get_array_length(&types)?;
+        let mut supported = vec![0i32; len.max(0) as usize];
+        env.get_int_array_region(&types, 0, &mut supported)?;
+        Ok(supported.contains(&HDR_TYPE_HDR10))
+    })();
+
+    match probe {
+        Ok(supported) => supported,
+        Err(error) => {
+            log::warn!("erika.video(android): 探测 HDR 能力失败，按不支持处理: {error}");
+            false
+        }
+    }
 }
 
 /// `Display.getRefreshRate()` 与当前模式（`Display.Mode`）的刷新率。

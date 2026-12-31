@@ -477,8 +477,17 @@ impl ThreadActor for ErikaEngine {
 /// 它自带一个 wgpu 29 的 device(帧由它导出成 dma-buf,宿主一个 GPU 设备都不用建),
 /// 建一次要几十毫秒 —— 不能在 UI 线程上做。
 fn new_presenter() -> Result<PresenterRuntime, String> {
-    PresenterRuntime::new(PresenterConfig::default())
-        .map_err(|error| format!("PresenterRuntime 创建失败: {error}"))
+    let mut config = PresenterConfig::default();
+    // 输出模式**写死 `Auto`**（HDR 自动协商）：HDR 源 + 显示器 / 宿主 caps 都够才升 HDR
+    // （Android 是 HDR10 PQ），其余一律 SDR —— 由 erika 自己回落并记 fallback reason
+    // （`renderer/output.rs::negotiate_output_mode`、`renderer/wgpu/android_output.rs`）。
+    // `auto(1.0)` = headroom 不设上限（跟显示器）；写大于 1 的值就是上限。
+    //
+    // 为什么不暴露成构造期选项：这是 `PresenterConfig` 的字段（上游没有运行时 setter），
+    // Linux 的常驻引擎又改不了；而 `Auto` 本来就已经是"该开就开、不能就退 SDR"的自动路径，
+    // 不需要调用方决定。以后真要"用户手动关 HDR"的开关再加选项。
+    config.renderer.output_mode = erika::renderer::output::OutputMode::auto(1.0);
+    PresenterRuntime::new(config).map_err(|error| format!("PresenterRuntime 创建失败: {error}"))
 }
 
 fn video_info_of(presenter: &PresenterRuntime) -> VideoInfo {

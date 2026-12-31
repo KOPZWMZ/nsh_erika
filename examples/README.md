@@ -6,7 +6,7 @@
 | --- | --- |
 | `demo_props` | **纯 props 控制**（没有句柄）：`src` / `playing` / `volume` / `muted` / `rate` + `on_progress` / `on_ended` 读回 + `command` 做 seek / 改画布比例 |
 | `demo_handle` | **标准句柄控制**：`ErikaPlayer::new()` + 控制条 + 进度 / 事件 / 状态订阅 + `frame_counters()` 的 `上屏 / 解码 / 白渲` 读数；带「全屏」切换（测 Android 出图面重建）和「比例」按钮（画布比例：自动 / 4:3 / 16:9 / 21:9） |
-| `demo_lifecycle` | **线程 / 引擎销毁 / 内存**：首页线程 + RSS + fd 快照（跟基线做差），一块无控制条的画面，反复进出看是否回落 |
+| `demo_lifecycle` | **线程 / 引擎销毁 / 内存**：首页线程 + RSS + fd 快照（跟基线做差），一块无控制条的画面，反复进出看是否回落；底栏一行**输出模式读数**（HDR 协商：实际编码 / 回落原因，走逃生舱的 `call_with` —— 这个 demo 为此开了 `escape-hatch`） |
 | `demo_danmaku` | **弹幕两条路**：Canvas 独立弹幕层（`danmaku_overlay`，60Hz）↔ 引擎合成，按钮实时切 |
 | `demo_common` | 四个共用的：进程快照、`bar/tap` 小控件、片源环境变量、`cargo run` 入口 |
 

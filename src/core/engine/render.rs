@@ -46,8 +46,9 @@ impl ErikaEngine {
                 window,
                 size,
                 scale,
+                caps,
             } => {
-                match self.attach_android_surface(window, size, scale) {
+                match self.attach_android_surface(window, size, scale, caps) {
                     // 第一次挂上就出一帧：不要等下一个 `DisplayTick`（最坏一帧黑屏）。
                     Ok(()) => {
                         self.video_unavailable = false;
@@ -213,12 +214,17 @@ impl ErikaEngine {
     /// 3. **移交进来的那份引用** → 处理完就放掉（`NativeWindow` 的 `Drop`）。
     ///    erika 在 `attach_surface` 内部自己 acquire 了它需要的那几份，
     ///    所以这里释放不会让它拿到悬空窗口。
+    ///
+    /// `caps`（宿主申报的 HDR 资格）**只在 attach 时带**：`resize_surface` 不重新协商，
+    /// 沿用上一次那份。所以 caps 变了得走 detach + attach（目前 caps 在一个视图的生命周期里
+    /// 不变，因为探测是在建视图时做的一次）。
     #[cfg(target_os = "android")]
     fn attach_android_surface(
         &mut self,
         window: crate::android::frames::NativeWindow,
         size: (u32, u32),
         scale: f64,
+        caps: erika::SurfaceOutputCapabilities,
     ) -> Result<(), String> {
         let width = size.0.max(1);
         let height = size.1.max(1);
@@ -235,6 +241,7 @@ impl ErikaEngine {
                 height,
                 scale,
             )
+            .with_output_capabilities(caps)
         };
         let result = if same && self.surface_metrics.is_some() {
             match self.presenter.resize_surface(width, height, scale) {

@@ -16,6 +16,7 @@ use nsh_base::theme;
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 use nsh_erika::PlatformComponents;
+use nsh_erika::erika::renderer::output::OutputRuntimeStatus;
 use nsh_erika_demo_common::{Snapshot, bar, tap, test_video};
 
 /// The app's UI set (`nsh.json` `"rust"`): what a TSX entry may import from
@@ -219,6 +220,24 @@ pub fn LifecyclePage() -> impl IntoElement {
     }
     cleanup(move || eprintln!("[demo] LifecyclePage 卸载：引擎应该开始销毁"));
 
+    // erika 的**输出协商结果**（HDR）：请求什么模式、实际跑成什么、回落原因。
+    // 探测结果（`SurfaceOutputCapabilities`）没有公开读法，但它就体现在这里 ——
+    // 屏不支持 / 不是 `SurfaceView` 时 `fallback_reason` 是 `display_hdr_unsupported` /
+    // `hybrid_composition_required`；升上了就是 `active_encoding = hdr10-pq`。
+    //
+    // 走逃生舱的 `call_with`（`runtime_snapshot()` 只在 presenter 上）——**这个 demo 临时
+    // 开 `escape-hatch` 就是为了这一行**；1Hz，够看清状态变化。
+    let output = signal(String::from("输出：还没取到"));
+    {
+        let player = player.clone();
+        let _ticker = stored(set_interval(Duration::from_millis(1000), move || {
+            if let Some(status) = player.call_with(|presenter| presenter.runtime_snapshot().output)
+            {
+                output.set(output_line(&status));
+            }
+        }));
+    }
+
     // 句柄交给组件即完成使命（组件在挂载时认领票据）；这一页不调任何控制方法。
     // `playing(true)` 是**固定值**：等于"初始配置"—— 不写它组件不会替你做决定（不自动播）。
     root.child(
@@ -231,9 +250,22 @@ pub fn LifecyclePage() -> impl IntoElement {
     .child(
         bar()
             .child(tap(|| "← 返回（销毁引擎）".to_string(), back))
+            .child(text(move || output.get()).text_color(move || theme().muted_foreground))
             .child(
                 text("这一页没有控制条：只看画面，返回即销毁")
                     .text_color(move || theme().muted_foreground),
             ),
+    )
+}
+
+/// 一行输出模式读数：erika 的协商结果（`OutputRuntimeStatus`）。
+fn output_line(output: &OutputRuntimeStatus) -> String {
+    format!(
+        "输出：请求 {:?} · 实际 {} · 回落 {}（×{}）· headroom {:.2}",
+        output.requested_mode,
+        output.active_encoding.label(),
+        output.fallback_reason.label(),
+        output.fallback_count,
+        output.active_headroom,
     )
 }

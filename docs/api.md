@@ -462,6 +462,7 @@ owner。所以：**卸载 = 关机**（摘表 + `engine.stop()`）；没人认�
 | 暂停时 | 不发布新帧，控件继续显示上一张 | 没有 publish 就没有重绘 | 同上 |
 | 后端 | `WgpuFallback`（Vulkan） | `PlatformNative`（D3D11） | Wgpu（Vulkan swapchain） |
 | 硬解 | VA-API 直通 | D3D11VA | 未实测 |
+| 输出模式 | SDR（导出路径硬编码） | SDR（D3D11） | 固定 `Auto`：建视图时探显示器（`Display.isHdr()` + `HDR_TYPE_HDR10`），随 attach 把 `SurfaceOutputCapabilities` 交给 erika —— HDR 源 + 支持 HDR10 + `SurfaceView` 才升 HDR10 PQ，否则回落 SDR 并记原因 |
 
 调用方看到的 API 三边完全一致，差异只在成本与内部机制上。
 
@@ -471,6 +472,7 @@ owner。所以：**卸载 = 关机**（摘表 + `engine.stop()`）；没人认�
 |---|---|---|
 | Windows 每帧一次 `CopyResource` + 一次 GPU 同步等待 | 4K 高帧率时的成本大头 | 上游 legacy `MISC_SHARED` 句柄没有 fence/keystate 原语，生产者只能等完再交 |
 | Windows 输出钉死 SDR | HDR 片源会被 tone-map | 想保留 HDR 要上游动渲染管线 |
+| Android HDR 只在建视图时探一次 | 系统里改 HDR 开关 / 换显示器要重新 attach（页面重挂、窗口变化）才生效 | 没有 DisplayListener；`set_output_headroom` 也还没接（`Auto`→HDR10 用不到它） |
 | Windows 每帧新纹理 + 每帧 `OpenSharedResource` | 分配器压力 | 由上游池化解决 |
 | Linux 需要两个**补丁前置**（wgpu-hal、libass） | 外部消费者必须自己备 | 见 [linux.md](linux.md)，一步脚本 |
 | 弹幕与视频同在一张纹理 | 出帧频率 = max(视频帧率, 弹幕平滑度) | 弹幕流畅时视频会重复合成；分层导出要上游改动 |

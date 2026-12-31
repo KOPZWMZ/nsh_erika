@@ -41,6 +41,15 @@
   （弹幕只有 24fps），一并修了。
 - 清掉 `docs/api.md` 里过时的 `FrameRate` / `set_frame_rate` / `frame_rate` 描述
   （那个 API 早前就删了）。
+- **输出模式固定为 `Auto`**（HDR 自动协商）：`PresenterConfig.renderer.output_mode =
+  OutputMode::auto(1.0)`。HDR 源 + 显示器能播才升（Android 是 HDR10 PQ），否则 SDR，由 erika
+  自己回落。没做构造期选项（Linux 常驻引擎改不了，`Auto` 已经是自动路径）。
+- **Android HDR：宿主申报接上了**。建视图时用 JNI 探显示器（`Display.isHdr()` +
+  `getHdrCapabilities().supportedHdrTypes` 含 `HDR_TYPE_HDR10`；`TextureView` 模式报
+  `hybrid_composition_required`），组成 `SurfaceOutputCapabilities` 随 `attach_surface` 交给
+  erika（`WgpuSurfaceHandle::with_output_capabilities`）。HDR 源 + HDR10 屏 + `SurfaceView`
+  才升 HDR10 PQ，其余回落 SDR 并记 `fallback_reason`。还没有 DisplayListener（系统里改 HDR
+  开关要重挂页面才生效）。
 
 ## [0.3.3] - 2026-12-09
 

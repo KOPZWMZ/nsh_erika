@@ -584,12 +584,17 @@ impl ViewSource {
     ///
     /// 命令面在 [`CanvasCmd::AttachSurface`]。这里**不需要**任何"要帧"信号：出帧的节奏
     /// 由引擎自己的节拍（`schedule.frame_due()`）决定，窗口只是个"往哪儿画"。
+    ///
+    /// `caps` 是宿主对这块屏 / 这块面的申报（HDR 资格、是否直通层…）：erika 的输出模式
+    /// 固定 `Auto`，它靠这份申报决定升 HDR 还是回落 SDR。**只在 attach 时带** ——
+    /// `resize_surface` 不重新协商（保留上次的）。
     #[cfg(target_os = "android")]
     pub(crate) fn attach_surface(
         &self,
         window: crate::android::frames::NativeWindow,
         size: (u32, u32),
         scale: f64,
+        caps: erika::SurfaceOutputCapabilities,
     ) {
         use crate::core::cmd::CanvasCmd;
         let _ = self
@@ -598,6 +603,7 @@ impl ViewSource {
                 window,
                 size,
                 scale,
+                caps,
             }));
     }
 
