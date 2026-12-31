@@ -7,7 +7,9 @@ publish = { workspace = true }
 [dependencies]
 nsh-core = "0.11.1"
 nsh-base = "0.11.1"
-nsh-erika = { path = "../.." }
+# 逃生舱：只为了读 erika 的输出协商结果（`call_with(|p| p.runtime_snapshot().output)`，
+# HDR 状态那一行）。正经的读法是以后的 typed diagnostics。
+nsh-erika = { path = "../..", features = ["escape-hatch"] }
 nsh-erika-demo-common = { path = "../demo_common" }
 
 [target.'cfg(target_os = "linux")'.dependencies]

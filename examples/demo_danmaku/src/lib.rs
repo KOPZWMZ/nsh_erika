@@ -113,6 +113,47 @@ fn DanmakuPage() -> impl IntoElement {
         player.danmaku().add_track(danmaku_uri, "弹幕");
     }
 
+    // 渲染探针：`frame_counters()` 每秒差分出「上屏 / 解码 / 白渲」—— 对比两条弹幕路线时
+    // 看的就是这个（独立层按显示帧画；引擎合成只跟出帧节奏）。
+    let fps_line = signal(String::from("上屏 --/s · 解码 --/s · 白渲 --/s"));
+    {
+        let player = player.clone();
+        let last = std::cell::Cell::new(None::<(u64, u64, u64, std::time::Instant)>);
+        let _ticker = stored(set_interval(Duration::from_secs(1), move || {
+            let Some(counters) = player.frame_counters() else {
+                fps_line.set("上屏 --/s · 解码 --/s · 白渲 --/s（会话已注销）".to_string());
+                return;
+            };
+            let now = std::time::Instant::now();
+            let (line, next) = nsh_erika_demo_common::frame_rate_line(
+                (counters.presented, counters.decoded, counters.rendered),
+                last.get(),
+                now,
+            );
+            fps_line.set(line);
+            last.set(Some(next));
+        }));
+    }
+
+    // HDR 探针：erika 的输出协商结果（`runtime_snapshot().output` 只在 presenter 上，
+    // 走逃生舱的 `call_with`）。1Hz 够看清状态变化 —— 另一个 demo 那行数据也来自这里。
+    //
+    // ⚠️ `call_with` 是同步等回执（最多 200ms），不能放在 UI 线程的 `set_interval` 里：
+    // UI 线程正是独立弹幕层逐帧重录 canvas 的地方，等一回执弹幕就"每秒跳一下"。
+    // 所以交给后台线程探，UI 每 500ms 只做一次锁读。
+    let hdr_line = signal(String::from("输出：还没取到"));
+    {
+        let hdr_slot = nsh_erika_demo_common::background_probe(Duration::from_secs(1), {
+            let player = player.clone();
+            move || player.call_with(|presenter| presenter.runtime_snapshot().output)
+        });
+        let _ticker = stored(set_interval(Duration::from_millis(500), move || {
+            if let Some(status) = *hdr_slot.lock().unwrap_or_else(|poison| poison.into_inner()) {
+                hdr_line.set(nsh_erika_demo_common::output_line(&status));
+            }
+        }));
+    }
+
     let toggle = {
         let player = player.clone();
         move || {
@@ -209,6 +250,8 @@ fn DanmakuPage() -> impl IntoElement {
                     format!("{} / {}", clock(position.get().as_secs_f64()), total)
                 })
                 .text_color(move || theme().muted_foreground),
-            ),
+            )
+            .child(text(move || fps_line.get()).text_color(move || theme().muted_foreground))
+            .child(text(move || hdr_line.get()).text_color(move || theme().muted_foreground)),
     )
 }

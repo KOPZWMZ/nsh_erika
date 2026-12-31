@@ -16,8 +16,7 @@ use nsh_base::theme;
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 use nsh_erika::PlatformComponents;
-use nsh_erika::erika::renderer::output::OutputRuntimeStatus;
-use nsh_erika_demo_common::{Snapshot, bar, tap, test_video};
+use nsh_erika_demo_common::{Snapshot, bar, output_line, tap, test_video};
 
 /// The app's UI set (`nsh.json` `"rust"`): what a TSX entry may import from
 /// `demo_lifecycle/native`.
@@ -227,12 +226,15 @@ pub fn LifecyclePage() -> impl IntoElement {
     //
     // 走逃生舱的 `call_with`（`runtime_snapshot()` 只在 presenter 上）——**这个 demo 临时
     // 开 `escape-hatch` 就是为了这一行**；1Hz，够看清状态变化。
+    // （`call_with` 是同步等回执，放后台线程探；UI 的 `set_interval` 里等会卡 UI 线程。）
     let output = signal(String::from("输出：还没取到"));
     {
-        let player = player.clone();
-        let _ticker = stored(set_interval(Duration::from_millis(1000), move || {
-            if let Some(status) = player.call_with(|presenter| presenter.runtime_snapshot().output)
-            {
+        let slot = nsh_erika_demo_common::background_probe(Duration::from_secs(1), {
+            let player = player.clone();
+            move || player.call_with(|presenter| presenter.runtime_snapshot().output)
+        });
+        let _ticker = stored(set_interval(Duration::from_millis(500), move || {
+            if let Some(status) = *slot.lock().unwrap_or_else(|poison| poison.into_inner()) {
                 output.set(output_line(&status));
             }
         }));
@@ -255,17 +257,5 @@ pub fn LifecyclePage() -> impl IntoElement {
                 text("这一页没有控制条：只看画面，返回即销毁")
                     .text_color(move || theme().muted_foreground),
             ),
-    )
-}
-
-/// 一行输出模式读数：erika 的协商结果（`OutputRuntimeStatus`）。
-fn output_line(output: &OutputRuntimeStatus) -> String {
-    format!(
-        "输出：请求 {:?} · 实际 {} · 回落 {}（×{}）· headroom {:.2}",
-        output.requested_mode,
-        output.active_encoding.label(),
-        output.fallback_reason.label(),
-        output.fallback_count,
-        output.active_headroom,
     )
 }

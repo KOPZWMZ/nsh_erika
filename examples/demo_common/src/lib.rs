@@ -381,7 +381,7 @@ pub fn bar() -> nsh_core::element::View {
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap_4()
+        .gap_3()
         .px(px(12.0))
         .py(px(8.0))
         .bg(move || theme().card)
@@ -457,6 +457,86 @@ pub fn clock(seconds: f64) -> String {
     } else {
         format!("{minutes}:{seconds:02}")
     }
+}
+
+/// 后台线程周期跑 `probe`，把最近一次 `Some` 的结果放进共享槽（给 UI 读）。
+///
+/// 为什么必须放后台：逃生舱的 `call_with` 是**同步等引擎线程回执**（最多 200ms），
+/// 而 `set_interval` 的回调跑在 UI 线程上 —— 那里正是独立弹幕层逐帧重录 canvas 的地方，
+/// 在 UI 线程上等一回执就会让弹幕"每秒跳一下"。放后台线程后，UI 那边只做一次锁读。
+///
+/// 连续 3 次 `None`（引擎没了 / 查询一直超时）就停。
+pub fn background_probe<T: Clone + Send + Sync + 'static>(
+    every: std::time::Duration,
+    mut probe: impl FnMut() -> Option<T> + Send + 'static,
+) -> std::sync::Arc<std::sync::Mutex<Option<T>>> {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let out = slot.clone();
+    std::thread::spawn(move || {
+        let mut misses = 0;
+        loop {
+            match probe() {
+                Some(value) => {
+                    *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(value);
+                    misses = 0;
+                }
+                None => {
+                    misses += 1;
+                    if misses >= 3 {
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(every);
+        }
+    });
+    out
+}
+
+/// 输出模式读数（HDR 探针）：erika 的协商结果（`OutputRuntimeStatus`）。
+///
+/// 上游类型，从 `ErikaPlayer::call_with` 的 `runtime_snapshot().output` 来
+/// （用它的 demo 为此开了 `escape-hatch`）。探测结果没有公开读法，但它就体现在
+/// 这里：屏不支持 / 不是 `SurfaceView` 时 `fallback_reason` 是
+/// `display_hdr_unsupported` / `hybrid_composition_required`；升上了就是
+/// `active_encoding = hdr10-pq`。
+pub fn output_line(output: &nsh_erika::erika::renderer::output::OutputRuntimeStatus) -> String {
+    format!(
+        "输出：请求 {:?} · 实际 {} · 回落 {}（×{}）· headroom {:.2}",
+        output.requested_mode,
+        output.active_encoding.label(),
+        output.fallback_reason.label(),
+        output.fallback_count,
+        output.active_headroom,
+    )
+}
+
+/// 渲染速率探针：`frame_counters()` 单调递增，按秒差分出「上屏 / 解码 / 白渲」。
+///
+/// `prev` 传上一次的 `(presented, decoded, rendered, at)`；返回（这一秒的读数，新基线）。
+/// 第一次调用（没有基线）只建基线、返回占位文本。
+///
+/// - `上屏`：宿主真的把新帧换到屏幕上的次数（`presented`）；
+/// - `解码`：解码器交出新内容的次数（`decoded`）；
+/// - `白渲`：引擎渲了但没上屏的帧（`rendered - presented`）。
+pub fn frame_rate_line(
+    counters: (u64, u64, u64),
+    prev: Option<(u64, u64, u64, std::time::Instant)>,
+    now: std::time::Instant,
+) -> (String, (u64, u64, u64, std::time::Instant)) {
+    let (presented_now, decoded_now, rendered_now) = counters;
+    let next = (presented_now, decoded_now, rendered_now, now);
+    let Some((prev_presented, prev_decoded, prev_rendered, at)) = prev else {
+        return ("上屏 --/s · 解码 --/s · 白渲 --/s".to_string(), next);
+    };
+    let dt = now.duration_since(at).as_secs_f64().max(0.001);
+    let presented = presented_now.saturating_sub(prev_presented) as f64 / dt;
+    let decoded = decoded_now.saturating_sub(prev_decoded) as f64 / dt;
+    let wasted = (rendered_now.saturating_sub(prev_rendered) as f64 / dt - presented).max(0.0);
+    (
+        format!("上屏 {presented:.1}/s · 解码 {decoded:.1}/s · 白渲 {wasted:.1}/s"),
+        next,
+    )
 }
 
 /// `cargo run` / 直接跑二进制时的入口：标题 + app id + 根组件。
