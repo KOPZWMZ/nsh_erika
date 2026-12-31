@@ -7,14 +7,14 @@
 //! | 宿主给什么 | 交一个 `gtk::Widget` 上去 | 每帧调 `draw(&ID2D1DeviceContext, size)` |
 //! | 一帧从哪来 | erika 导出线性 dma-buf | erika 发布 `MISC_SHARED` 快照 |
 //! | 怎么上屏 | `GdkDmabufTexture` 贴到 `gtk::Picture` | `OpenSharedResource` → `CreateBitmapFromDxgiSurface` → `DrawBitmap` |
-//! | 谁驱动 | GTK frame clock 的 tick（**只取货**） | ticker 线程等 DWM 合成帧（`DwmFlush`；失败退化为 ~16.7ms sleep）后发 `display_tick`；出不出由引擎 `content_due()` 判 |
+//! | 谁驱动 | GTK frame clock 的 tick（**只取货**） | ticker 线程每 16ms 发 `display_tick`，发现帧槽 generation 变化后 `redraw()`；出不出由引擎 `content_due()` 判 |
 //!
 //! ## 一帧的路径
 //!
 //! ```text
 //! 引擎线程（自驱，按 schedule 的帧节拍）：
 //!  render_tick → 发布 MISC_SHARED 快照（只写帧槽，不叫醒宿主）
-//! ticker 线程（每 vsync）：display_tick → 发现 generation 变化 → ctx.redraw()
+//! ticker 线程（每 16ms）：display_tick → 发现 generation 变化 → ctx.redraw()
 //!                                                                        ↓
 //! NSH 调 draw(dc, size)
 //!  ├ 从 dc 反查 NSH 的 D3D11 device（ID2D1Device2::GetDxgiDevice → GetParent）
@@ -88,16 +88,15 @@ pub struct ErikaView {
     ticker: Option<Ticker>,
 }
 
-/// vsync：每次等到下一帧（`DwmFlush`）后：敲引擎的 `display_tick()`，再看帧槽的代号
-/// 有没有前进；前进了就 `redraw()` 请宿主去 `draw()` 取货（和 Linux GTK tick 回调
-/// "display_tick + frame_snapshot" 同一个模型）。
+/// 每 16ms 一拍：敲引擎的 `display_tick()`，再看帧槽的代号有没有前进；前进了就
+/// `redraw()` 请宿主去 `draw()` 取货（和 Linux GTK tick 回调 "display_tick + frame_snapshot"
+/// 同一个模型）。
 ///
-/// 引擎发布不再叫醒宿主（`FrameSlot` 的 waker 已移除）：宿主每个 vsync 自己来发现新帧。
+/// 引擎发布不再叫醒宿主（`FrameSlot` 的 waker 已移除）：宿主每一拍自己来发现新帧。
 /// 没有这个线程的话，Windows 的 `draw` 是按需调用的，没人会来拉帧。
 ///
-/// 不用固定 `sleep(16ms)`：它是 62.5Hz，会和 60Hz 显示器拍频；而且 Win32 定时器默认
-/// ~15.6ms 粒度，`sleep` 会随机多睡一拍。`DwmFlush` 直接等下一次合成帧（60Hz 就是
-/// 16.67ms），对齐真正的显示节奏。
+/// 试过用 `DwmFlush()` 等 DWM 合成帧（以及 16.667ms 定时器），实测在 Windows 上反而更不
+/// 稳定；固定 16ms（≈62.5Hz）目前最稳。
 struct Ticker {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -110,19 +109,8 @@ impl Drop for Ticker {
 }
 
 impl Ticker {
-    /// 没有 DWM 合成（锁屏 / 远程会话等，`DwmFlush` 失败）时的兜底周期。
-    /// 16.667ms = 60Hz；比引擎的 16ms 上限略大，每拍都能过。
-    const FALLBACK_PERIOD: Duration = Duration::from_nanos(16_666_667);
-
-    /// 等到下一帧。`DwmFlush` 失败说明没有可等的合成帧，退回固定周期。
-    fn wait_for_frame() {
-        // SAFETY: 无参 Win32 调用，不涉及指针。
-        let result =
-            unsafe { nsh_platform_windows::windows::Win32::Graphics::Dwm::DwmFlush() };
-        if result.is_err() {
-            std::thread::sleep(Self::FALLBACK_PERIOD);
-        }
-    }
+    /// 固定 16ms（≈62.5Hz）：和引擎的 16ms 上限同一拍。
+    const PERIOD: Duration = Duration::from_millis(16);
 
     fn start(source: ViewSource, cx: ComponentContext) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -136,13 +124,13 @@ impl Ticker {
                     if !source.is_alive() {
                         break;
                     }
-                    Self::wait_for_frame();
                     source.display_tick();
                     let generation = source.frame_generation();
                     if generation != last_generation {
                         last_generation = generation;
                         cx.redraw();
                     }
+                    std::thread::sleep(Self::PERIOD);
                 }
             });
         if let Err(error) = spawned {
