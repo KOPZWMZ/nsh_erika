@@ -16,13 +16,13 @@ use nsh_erika::simple::CanvasAspect;
 /// 片源：`TEST_VIDEO`（环境变量）。空串 = 没有媒体。
 pub fn test_video() -> String {
     std::env::var("TEST_VIDEO")
-        .unwrap_or_else(|_| "http://192.168.110.22:8765/video.mkv".to_string())
+        .unwrap_or_else(|_| "http://127.0.0.1:8765/video.mkv".to_string())
 }
 
 /// 弹幕：`TEST_DANMAKU`，`off` = 不挂。
 pub fn test_danmaku() -> String {
     std::env::var("TEST_DANMAKU")
-        .unwrap_or_else(|_| "http://192.168.110.22:8765/danmaku.json".to_string())
+        .unwrap_or_else(|_| "http://127.0.0.1:8765/danmaku.json".to_string())
 }
 
 /// 把 `aspect` 的矩形内接到容器里（宽 / 高，居中由父容器负责）。

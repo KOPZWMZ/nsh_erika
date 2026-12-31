@@ -4,8 +4,6 @@
 //! - 读回：`subscribe_progress`（10Hz 进度）+ `subscribe_events`（状态/错误/换轨）+
 //!   `subscribe_status`（音量/静音/错误快照）；
 //! - 每帧读数：`frame_counters()` 差分出 `上屏 / 解码 / 白渲` 三个速率。
-//! - 全屏切换：「全屏」按钮把视频画面盒子切成铺满整个窗口（触发 SurfaceView 尺寸变化，
-//!   用来测 Android 转屏 / 全屏时的出图面重建）。
 //! - 画布比例：「比例」按钮在 自动 → 4:3 → 16:9 → 21:9 之间循环
 //!   （`set_canvas_aspect`，字幕坐标空间会自动跟着切 `Output`/`Picture`）。
 //!
@@ -87,8 +85,6 @@ fn HandlePage() -> impl IntoElement {
     let volume = signal(player.volume());
     let muted = signal(player.is_muted());
     let error = signal(player.last_error());
-    // 「全屏」测试按钮：画面盒子从"按视频比例内接"切成"铺满舞台"，再点一次还原。
-    let fullscreen = signal(false);
     // 「比例」测试按钮：画布比例（`None` = 跟片源）。盒子也按它算，这样 4:3 时导出帧正好铺满盒子。
     let canvas_aspect = signal(CanvasAspect::Source);
 
@@ -211,7 +207,6 @@ fn HandlePage() -> impl IntoElement {
             muted.set(next);
         }
     };
-    let toggle_fullscreen = move || fullscreen.update(|fullscreen| *fullscreen = !*fullscreen);
     let cycle_aspect = {
         let player = player.clone();
         move || {
@@ -303,21 +298,15 @@ fn HandlePage() -> impl IntoElement {
                 .relative()
                 .w(move || {
                     let stage = stage_size.get();
-                    let width = if fullscreen.get() {
-                        stage.width.0
-                    } else {
-                        fit_video(canvas_aspect.get().ratio().or(aspect.get()), stage).0
-                    };
-                    Length::from(Points(width))
+                    Length::from(Points(
+                        fit_video(canvas_aspect.get().ratio().or(aspect.get()), stage).0,
+                    ))
                 })
                 .h(move || {
                     let stage = stage_size.get();
-                    let height = if fullscreen.get() {
-                        stage.height.0
-                    } else {
-                        fit_video(canvas_aspect.get().ratio().or(aspect.get()), stage).1
-                    };
-                    Length::from(Points(height))
+                    Length::from(Points(
+                        fit_video(canvas_aspect.get().ratio().or(aspect.get()), stage).1,
+                    ))
                 })
                 .child(video),
         )
@@ -345,17 +334,6 @@ fn HandlePage() -> impl IntoElement {
                 mute,
             ))
             .child(tap(|| "停止".to_string(), stop))
-            .child(tap(
-                move || {
-                    if fullscreen.get() {
-                        "退出全屏"
-                    } else {
-                        "全屏"
-                    }
-                    .to_string()
-                },
-                toggle_fullscreen,
-            ))
             .child(tap(
                 move || format!("比例: {}", canvas_aspect_label(canvas_aspect.get())),
                 cycle_aspect,
