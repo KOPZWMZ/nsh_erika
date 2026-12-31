@@ -4,8 +4,8 @@
 
 | 目录 | 测什么 |
 | --- | --- |
-| `demo_props` | **纯 props 控制**（没有句柄）：`src` / `playing` / `volume` / `muted` / `rate` + `on_progress` / `on_ended` 读回 + `command` 做 seek |
-| `demo_handle` | **标准句柄控制**：`ErikaPlayer::new()` + 控制条 + 进度 / 事件 / 状态订阅 + `frame_counters()` 的 `上屏 / 解码 / 白渲` 读数；带「全屏」切换按钮（测 Android 出图面重建） |
+| `demo_props` | **纯 props 控制**（没有句柄）：`src` / `playing` / `volume` / `muted` / `rate` + `on_progress` / `on_ended` 读回 + `command` 做 seek / 改画布比例 |
+| `demo_handle` | **标准句柄控制**：`ErikaPlayer::new()` + 控制条 + 进度 / 事件 / 状态订阅 + `frame_counters()` 的 `上屏 / 解码 / 白渲` 读数；带「全屏」切换（测 Android 出图面重建）和「比例」按钮（画布比例：自动 / 4:3 / 16:9 / 21:9） |
 | `demo_lifecycle` | **线程 / 引擎销毁 / 内存**：首页线程 + RSS + fd 快照（跟基线做差），一块无控制条的画面，反复进出看是否回落 |
 | `demo_danmaku` | **弹幕两条路**：Canvas 独立弹幕层（`danmaku_overlay`，60Hz）↔ 引擎合成，按钮实时切 |
 | `demo_common` | 四个共用的：进程快照、`bar/tap` 小控件、片源环境变量、`cargo run` 入口 |
@@ -65,6 +65,16 @@ cargo 忽略（四条无害的 "patch for the non root package will be ignored" 
 | `cargo run` | `src/main.rs` → `nsh_erika_demo_common::run_native` |
 
 少一个，那条路径上 `erika.video` 就是未知组件。
+
+## `nsh.json` 的 `capabilities`
+
+四个 demo 的 `nsh.json` 都声明了同一份能力：`process.env`（`TEST_VIDEO` / `TEST_DANMAKU`，
+`nsh run --target android` 要它才转发）+ `"windows": true`。
+
+⚠️ 一旦 `nsh.json` 写了 `capabilities`，nsh 生成的 capability 集就是**白名单**（没列的
+全拒）—— 所以必须带 `windows: true`，否则 `nsh run` 会报
+`nsh/desktop: windows of the app's own are not granted by capabilities.windows`
+并且**窗口不开**（日志里只有一行 WARN）。反过来，完全不写 `capabilities` 就是默认不受限。
 
 ## Android
 

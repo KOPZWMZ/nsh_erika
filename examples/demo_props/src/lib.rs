@@ -4,7 +4,7 @@
 //!
 //! - 状态 prop：`src` / `playing` / `muted` / `volume` / `rate`（都是信号的闭包 = 控制端）；
 //! - 读回：`on_progress` / `on_ended`（没有句柄可读，全靠事件）；
-//! - 动作：`command` 传 `VideoCommand::Seek`（`seek` 没有等价 prop，所以是命令）；
+//! - 动作：`command` 传 `VideoCommand::Seek` / `SetCanvasAspect`（没有等价 prop，所以是命令）；
 //! - 帧率读数：`on_frames`（每秒一份累计计数器）+ 自己差分出 `上屏 / 解码 / 白渲`。
 //!
 //! 引擎由组件自己建、自己销毁（挂载即建，卸载即销毁）。
@@ -20,7 +20,7 @@ use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 use nsh_erika::PlatformComponents;
 use nsh_erika::simple::{CommandRequest, VideoCommand};
-use nsh_erika_demo_common::{bar, clock, tap, test_video};
+use nsh_erika_demo_common::{bar, canvas_aspect_label, clock, next_canvas_aspect, tap, test_video};
 
 /// The app's UI set (`nsh.json` `"rust"`).
 #[native_module("demo_props/native")]
@@ -67,6 +67,8 @@ fn PropsPage() -> impl IntoElement {
     let volume = signal(1.0_f32);
     // 倍速在 0.5 / 1 / 1.5 / 2 之间循环
     let rate = signal(1.0_f64);
+    // 画布比例（`None` = 跟片源）：自动 → 4:3 → 16:9 → 21:9，走 `command`
+    let canvas_aspect = signal(None::<f32>);
     // 帧率读数：props 路线没有句柄读 `frame_counters()`，靠组件的 `on_frames` 事件
     // （每秒一份**累计值**），自己差分出 `上屏 / 解码 / 白渲` 三个速率。
     let fps_line = signal(String::from("上屏 --/s · 解码 --/s · 白渲 --/s"));
@@ -187,6 +189,19 @@ fn PropsPage() -> impl IntoElement {
                     toggle_muted,
                 ))
                 .child(tap(move || format!("倍速 {:.1}x", rate.get()), cycle_rate))
+                .child(tap(
+                    move || format!("比例: {}", canvas_aspect_label(canvas_aspect.get())),
+                    {
+                        let command = command;
+                        move || {
+                            let next = next_canvas_aspect(canvas_aspect.get());
+                            canvas_aspect.set(next);
+                            command.set(Some(CommandRequest::new(VideoCommand::SetCanvasAspect(
+                                next,
+                            ))));
+                        }
+                    },
+                ))
                 .child(
                     text(move || {
                         let total = duration

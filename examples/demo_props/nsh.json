@@ -3,6 +3,15 @@
     "name": "demo_props",
     "rust": ".",
     "root": "App",
+    "capabilities": {
+        "process": {
+            "env": [
+                "TEST_VIDEO",
+                "TEST_DANMAKU"
+            ]
+        },
+        "windows": true
+    },
     "android": {
         "libraries": [
             "../../.vendor/libcxx-shared.aar"

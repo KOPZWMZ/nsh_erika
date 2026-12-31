@@ -42,6 +42,39 @@ pub fn fit_video(aspect: Option<f32>, size: Size<Points>) -> (f32, f32) {
     }
 }
 
+/// 「画布比例」测试按钮的档位：自动（跟片源）→ 4:3 → 16:9 → 21:9 → 自动。
+pub const CANVAS_ASPECTS: [Option<f32>; 4] =
+    [None, Some(4.0 / 3.0), Some(16.0 / 9.0), Some(21.0 / 9.0)];
+
+/// 档位的显示名：`自动` / `4:3` / `16:9` / `21:9`。
+pub fn canvas_aspect_label(aspect: Option<f32>) -> String {
+    let near = |target: f32| aspect.is_some_and(|a| (a - target).abs() < 0.01);
+    if aspect.is_none() {
+        "自动".to_string()
+    } else if near(4.0 / 3.0) {
+        "4:3".to_string()
+    } else if near(16.0 / 9.0) {
+        "16:9".to_string()
+    } else if near(21.0 / 9.0) {
+        "21:9".to_string()
+    } else {
+        format!("{:.2}:1", aspect.unwrap_or(0.0))
+    }
+}
+
+/// 下一个档位（当前值不在表里就从「自动」的下一格开始）。
+pub fn next_canvas_aspect(current: Option<f32>) -> Option<f32> {
+    let index = CANVAS_ASPECTS
+        .iter()
+        .position(|candidate| match (candidate, current) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() < 0.01,
+            _ => false,
+        })
+        .unwrap_or(0);
+    CANVAS_ASPECTS[(index + 1) % CANVAS_ASPECTS.len()]
+}
+
 /// 一次进程级快照：**全部**线程名的直方图 + RSS。
 ///
 /// 为什么不再只数 `erika-engine`：那只是一个线程名，erika 底下的 mpv / libplacebo /

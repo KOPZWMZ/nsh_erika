@@ -6,6 +6,8 @@
 //! - 每帧读数：`frame_counters()` 差分出 `上屏 / 解码 / 白渲` 三个速率。
 //! - 全屏切换：「全屏」按钮把视频画面盒子切成铺满整个窗口（触发 SurfaceView 尺寸变化，
 //!   用来测 Android 转屏 / 全屏时的出图面重建）。
+//! - 画布比例：「比例」按钮在 自动 → 4:3 → 16:9 → 21:9 之间循环
+//!   （`set_canvas_aspect`，字幕坐标空间会自动跟着切 `Output`/`Picture`）。
 //!
 //! 引擎所有权：`new()` 的句柄带票据 → `bind_player` 交给组件 → 组件挂载时认领，卸载即销毁。
 //! 这一页**不挂弹幕**（弹幕见 `demo_danmaku`）。
@@ -21,7 +23,9 @@ use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 use nsh_erika::PlatformComponents;
 use nsh_erika::{PlayerState, events::ErikaEvent};
-use nsh_erika_demo_common::{Snapshot, bar, fit_video, status_line, tap, test_video};
+use nsh_erika_demo_common::{
+    Snapshot, bar, canvas_aspect_label, fit_video, next_canvas_aspect, status_line, tap, test_video,
+};
 
 /// The app's UI set (`nsh.json` `"rust"`).
 #[native_module("demo_handle/native")]
@@ -85,6 +89,8 @@ fn HandlePage() -> impl IntoElement {
     let error = signal(player.last_error());
     // 「全屏」测试按钮：画面盒子从"按视频比例内接"切成"铺满舞台"，再点一次还原。
     let fullscreen = signal(false);
+    // 「比例」测试按钮：画布比例（`None` = 跟片源）。盒子也按它算，这样 4:3 时导出帧正好铺满盒子。
+    let canvas_aspect = signal(None::<f32>);
 
     // ① 进度：10Hz，位置 + 时长引擎已经算好
     let mut progress = player.subscribe_progress();
@@ -132,10 +138,16 @@ fn HandlePage() -> impl IntoElement {
     // ③ presenter 侧的观测量（音量 / 静音 / 错误）
     let mut status = player.subscribe_status();
     spawn(async move {
+        let mut last_layout = None;
         while let Some(snapshot) = status.next().await {
             volume.set(snapshot.volume);
             muted.set(snapshot.muted);
             error.set(snapshot.error);
+            // 字幕坐标空间：设了画布比例会自动变 `Output`（能看见它确实跟着切）。
+            if last_layout != Some(snapshot.subtitle.layout) {
+                last_layout = Some(snapshot.subtitle.layout);
+                println!("字幕坐标空间: {:?}", snapshot.subtitle.layout);
+            }
         }
     });
 
@@ -200,6 +212,14 @@ fn HandlePage() -> impl IntoElement {
         }
     };
     let toggle_fullscreen = move || fullscreen.update(|fullscreen| *fullscreen = !*fullscreen);
+    let cycle_aspect = {
+        let player = player.clone();
+        move || {
+            let next = next_canvas_aspect(canvas_aspect.get());
+            player.set_canvas_aspect(next);
+            canvas_aspect.set(next);
+        }
+    };
     // 帧率读数：**每秒**采一次 `frame_counters()`，看两个数。
     //
     // - `上屏`：宿主**真的把新帧换到屏幕上**的次数（`presented`，由控件的 tick / draw 上报）
@@ -286,7 +306,7 @@ fn HandlePage() -> impl IntoElement {
                     let width = if fullscreen.get() {
                         stage.width.0
                     } else {
-                        fit_video(aspect.get(), stage).0
+                        fit_video(canvas_aspect.get().or(aspect.get()), stage).0
                     };
                     Length::from(Points(width))
                 })
@@ -295,7 +315,7 @@ fn HandlePage() -> impl IntoElement {
                     let height = if fullscreen.get() {
                         stage.height.0
                     } else {
-                        fit_video(aspect.get(), stage).1
+                        fit_video(canvas_aspect.get().or(aspect.get()), stage).1
                     };
                     Length::from(Points(height))
                 })
@@ -335,6 +355,10 @@ fn HandlePage() -> impl IntoElement {
                     .to_string()
                 },
                 toggle_fullscreen,
+            ))
+            .child(tap(
+                move || format!("比例: {}", canvas_aspect_label(canvas_aspect.get())),
+                cycle_aspect,
             ))
             .child(
                 text(move || {

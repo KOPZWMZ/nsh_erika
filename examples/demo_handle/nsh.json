@@ -9,7 +9,8 @@
                 "TEST_VIDEO",
                 "TEST_DANMAKU"
             ]
-        }
+        },
+        "windows": true
     },
     "android": {
         "libraries": [
